@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from inspect import signature
 
+import pytest
+
+from grandgousier.archive import auto_process
 from grandgousier.astrometry.gaia_wcs_com import (
     GAIA_WCS_COM_ALGORITHM,
     GAIA_WCS_COM_POLICY,
@@ -59,6 +63,41 @@ def test_stage2_recipe_kwargs_include_approved_centering_and_qc_defaults():
         "fwhm_header_unit": GAIA_WCS_COM_POLICY["fwhm_header_unit"],
     }
     assert {key: kwargs[key] for key in expected} == expected
+
+
+def test_unknown_recipe_key_and_centering_algorithm_fail_before_archive_scan(monkeypatch, tmp_path):
+    def forbid_scan(*_args, **_kwargs):
+        pytest.fail("invalid recipe must not reach discovery or indexing")
+
+    for name in ("scan_archive_path", "scan_archive_paths", "index_detected_archive_files"):
+        monkeypatch.setattr(auto_process, name, forbid_scan)
+    kwargs = _stage2_recipe_kwargs("stage3_scale_v1")
+    with pytest.raises(TypeError, match="unknown_recipe_key"):
+        signature(auto_process.process_archive_path).bind(
+            object(), root=tmp_path, execute=True, unknown_recipe_key=True, **kwargs,
+        )
+    kwargs["astrometric_centering_algorithm"] = "not_an_algorithm"
+    with pytest.raises(ValueError, match="astrometric_centering_algorithm"):
+        auto_process.process_archive_path(object(), root=tmp_path, execute=True, **kwargs)
+
+
+def test_automatic_stage2_recipe_checks_fetch_limit_and_effective_science_veto():
+    recipe = _recipe_json()
+    recipe["automatic_gaia_catalog"] = True
+    recipe["working_catalog_provenance"] = {"magnitude_limit": None}
+    recipe["quality_policy"]["require_detection_support_effective"] = False
+    assert assess_stage2_recipe_json(recipe).ready
+
+    recipe["quality_policy"]["require_detection_support_effective"] = True
+    veto = assess_stage2_recipe_json(recipe)
+    assert veto.status == RECIPE_MISMATCH
+    assert any("require_detection_support_effective" in reason for reason in veto.mismatch_reasons)
+
+    recipe["quality_policy"]["require_detection_support_effective"] = False
+    recipe["working_catalog_provenance"]["magnitude_limit"] = 19.0
+    assert assess_stage2_recipe_json(recipe).status == RECIPE_MISMATCH
+    del recipe["working_catalog_provenance"]["magnitude_limit"]
+    assert assess_stage2_recipe_json(recipe).status == MISSING_PROVENANCE
 
 
 def test_centering_policy_cli_options_are_available_with_canonical_defaults():

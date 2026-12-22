@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -379,6 +380,8 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
     import sys
     import types
 
+    from grandgousier.archive.auto_process import process_archive_path
+
     root = tmp_path / "processed"
     batch = root / "2018" / "09" / "16"
     resume_batch = root / "parent-b" / "2018-09-17"
@@ -435,8 +438,10 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
     process_calls = []
 
     process_response = {"result": FakeArchiveResult()}
+    process_signature = signature(process_archive_path)
 
     def fake_process_archive_path(session, **kwargs):
+        process_signature.bind(session, **kwargs)
         process_calls.append(kwargs)
         return process_response["result"]
 
@@ -992,7 +997,10 @@ def test_gaia_catalog_uses_scoped_archive_handoff(monkeypatch, tmp_path: Path):
     )
     process_calls = []
 
-    def fake_process_archive_path(_session, **kwargs):
+    process_signature = signature(auto_process.process_archive_path)
+
+    def fake_process_archive_path(session, **kwargs):
+        process_signature.bind(session, **kwargs)
         process_calls.append(kwargs)
         return SimpleNamespace(
             status="FAILED_PRECONDITION_CATALOG",

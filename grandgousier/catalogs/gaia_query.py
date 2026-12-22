@@ -4,6 +4,7 @@ import asyncio
 import csv
 import inspect
 import io
+import json
 import math
 import re
 import time
@@ -101,6 +102,7 @@ class GaiaWorkingCatalog:
         "_closed",
         "_dec_deg",
         "_g_mag",
+        "_online_field_coverage",
         "_ra_deg",
         "_source_ids",
         "_spatial_index",
@@ -130,6 +132,7 @@ class GaiaWorkingCatalog:
 
     def _set_arrays(self, rows: Mapping[str, tuple[float, float, float]]) -> None:
         self._spatial_index = None
+        self._online_field_coverage: tuple[frozenset[int], str] | None = None
         source_ids = sorted(rows, key=lambda source_id: (int(source_id), source_id))
         width = max((len(source_id) for source_id in source_ids), default=1)
         self._source_ids = np.asarray(source_ids, dtype=f"<U{width}")
@@ -172,6 +175,28 @@ class GaiaWorkingCatalog:
     def __len__(self) -> int:
         self._ensure_open()
         return len(self._source_ids)
+
+    def _bind_online_field_coverage(
+        self, frame_ids: Iterable[int], provenance: dict[str, Any]
+    ) -> None:
+        """Keep proof tied to this live snapshot, not to a reconstructed subset."""
+        self._ensure_open()
+        self._online_field_coverage = (
+            frozenset(frame_ids), json.dumps(provenance, sort_keys=True, allow_nan=False)
+        )
+
+    def _covers_online_frames(
+        self, frame_ids: Iterable[int], provenance: dict[str, Any]
+    ) -> bool:
+        if self._online_field_coverage is None:
+            return False
+        covered_frames, fetch_provenance = self._online_field_coverage
+        selected_frames = frozenset(frame_ids)
+        return (
+            bool(selected_frames)
+            and selected_frames.issubset(covered_frames)
+            and fetch_provenance == json.dumps(provenance, sort_keys=True, allow_nan=False)
+        )
 
     def clear(self) -> None:
         """Release all rows while leaving this catalog open and reusable as empty."""
@@ -1092,10 +1117,13 @@ async def fetch_gaia_working_catalog(
     max_subdivision_depth: int = 12,
     max_physical_parts: int = 4096,
     gaia_timeout_sec: float = 120.0,
+    require_complete_coverage: bool = False,
 ) -> tuple[GaiaWorkingCatalog, dict[str, Any]]:
-    """Fetch a complete in-memory Gaia catalog for selected spherical footprints.
+    """Fetch an in-memory Gaia catalog for selected spherical footprints.
 
     ``cones`` contains already-selected ``(ra_deg, dec_deg, radius_deg)`` footprints;
+    With ``mag_limit=None`` the acquisition has no G predicate, so faint neighbors
+    and sources with missing G can be used without making them photometry targets.
     ``max_radius_deg`` is a required finite positive bound for each cone and for a
     conservative spherical cap enclosing the complete selected field;
     no frame selection, database session, persistence, or filesystem output is used.
@@ -1107,6 +1135,9 @@ async def fetch_gaia_working_catalog(
     Diagnostics count one logical field query separately from physical spatial
     parts; provider retries are counted in ``provider_attempts``. All diagnostics
     contain only JSON-safe scalars/lists/dicts.
+    Field acquisition requires ``require_complete_coverage=True``: a TAP part with
+    no completion proof fails over to another provider. Protocol probes can inspect
+    status-less CSV rows without reporting those rows as complete coverage.
     """
 
     if isinstance(max_radius_deg, (bool, np.bool_)):
@@ -1195,6 +1226,7 @@ async def fetch_gaia_working_catalog(
         "provider_failures_omitted": 0,
         "overflow_events": [],
         "partial_rows_discarded": False,
+        "coverage_complete": True,
     }
     rows_by_id: dict[str, tuple[float, float, float]] = {}
     catalog: GaiaWorkingCatalog | None = None
@@ -1219,23 +1251,30 @@ async def fetch_gaia_working_catalog(
             maxrec=int(maxrec),
             diagnostics=diagnostics,
             max_physical_parts=int(max_physical_parts),
+            require_complete_coverage=require_complete_coverage,
         )
         if initial_rows is None:
             diagnostics["overflow_splits"] += 1
-            for tile in _subdivide_sky_tile((0.0, 360.0, -90.0, 90.0)):
-                if _sky_tile_intersects_cones(tile, selected_cones):
-                    await _fetch_gaia_working_catalog_tile(
-                        tile,
-                        depth=1,
-                        cones=selected_cones,
-                        providers=ordered_providers,
-                        mag_limit=mag_limit,
-                        maxrec=int(maxrec),
-                        max_subdivision_depth=int(max_subdivision_depth),
-                        max_physical_parts=int(max_physical_parts),
-                        diagnostics=diagnostics,
-                        rows_by_id=rows_by_id,
-                    )
+            tiles = [
+                tile for tile in _subdivide_sky_tile((0.0, 360.0, -90.0, 90.0))
+                if _sky_tile_intersects_cones(tile, selected_cones)
+            ]
+            if not tiles:
+                raise RuntimeError("Gaia spatial subdivision produced no field coverage")
+            for tile in tiles:
+                await _fetch_gaia_working_catalog_tile(
+                    tile,
+                    depth=1,
+                    cones=selected_cones,
+                    providers=ordered_providers,
+                    mag_limit=mag_limit,
+                    maxrec=int(maxrec),
+                    max_subdivision_depth=int(max_subdivision_depth),
+                    max_physical_parts=int(max_physical_parts),
+                    require_complete_coverage=require_complete_coverage,
+                    diagnostics=diagnostics,
+                    rows_by_id=rows_by_id,
+                )
         else:
             diagnostics["rows_received"] += len(initial_rows)
             _merge_working_catalog_rows(rows_by_id, initial_rows)
@@ -1251,6 +1290,7 @@ async def fetch_gaia_working_catalog(
         if catalog is not None:
             catalog.clear()
         diagnostics["partial_rows_discarded"] = True
+        diagnostics["coverage_complete"] = False
         diagnostics["failure_type"] = type(exc).__name__
         raise GaiaWorkingCatalogFetchError(diagnostics) from None
     finally:
@@ -1581,6 +1621,7 @@ async def _query_gaia_working_catalog_part(
     maxrec: int,
     diagnostics: dict[str, Any],
     max_physical_parts: int,
+    require_complete_coverage: bool,
 ) -> list[Any] | None:
     if diagnostics["physical_parts"] >= max_physical_parts:
         raise RuntimeError("maximum physical Gaia TAP part count exceeded")
@@ -1645,12 +1686,24 @@ async def _query_gaia_working_catalog_part(
                 )
 
             rows = list(results)
-            if len(rows) >= maxrec and status not in {"OK"}:
+            if len(rows) >= maxrec and status != "OK":
                 diagnostics["overflow_events"].append(
                     {"part": part_number, "provider": provider_name, "query_status": "MAXREC_REACHED"}
                 )
                 _append_once(diagnostics["providers_used"], provider_name)
                 return None
+            if len(rows) > maxrec:
+                raise _TapIncompleteResponseError(
+                    "Gaia TAP response exceeded MAXREC despite reporting success"
+                )
+            if status != "OK" or (
+                isinstance(response, _TapResponse) and response.format != "votable"
+            ):
+                if require_complete_coverage:
+                    raise _TapIncompleteResponseError(
+                        "Gaia TAP response does not prove a complete bounded result"
+                    )
+                diagnostics["coverage_complete"] = False
             _append_once(diagnostics["providers_used"], provider_name)
             return rows
         except _TapIncompleteResponseError as exc:
@@ -1689,6 +1742,7 @@ async def _fetch_gaia_working_catalog_tile(
     maxrec: int,
     max_subdivision_depth: int,
     max_physical_parts: int,
+    require_complete_coverage: bool,
     diagnostics: dict[str, Any],
     rows_by_id: dict[str, tuple[float, float, float]],
 ) -> None:
@@ -1708,6 +1762,7 @@ async def _fetch_gaia_working_catalog_tile(
         maxrec=maxrec,
         diagnostics=diagnostics,
         max_physical_parts=max_physical_parts,
+        require_complete_coverage=require_complete_coverage,
     )
     if rows is not None:
         diagnostics["rows_received"] += len(rows)
@@ -1731,6 +1786,7 @@ async def _fetch_gaia_working_catalog_tile(
             maxrec=maxrec,
             max_subdivision_depth=max_subdivision_depth,
             max_physical_parts=max_physical_parts,
+            require_complete_coverage=require_complete_coverage,
             diagnostics=diagnostics,
             rows_by_id=rows_by_id,
         )

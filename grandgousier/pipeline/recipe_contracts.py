@@ -84,6 +84,11 @@ def stage2_recipe_process_kwargs(recipe: str) -> dict[str, Any]:
     return dict(_STAGE3_SCALE_V1_PROCESS_KWARGS)
 
 
+def validate_astrometric_centering_algorithm(algorithm: str) -> None:
+    if algorithm != GAIA_WCS_COM_ALGORITHM:
+        raise ValueError(f"astrometric_centering_algorithm must be {GAIA_WCS_COM_ALGORITHM!r}")
+
+
 def assess_stage2_recipe_json(
     recipe_json: Mapping[str, Any] | None,
     *,
@@ -182,6 +187,25 @@ def assess_stage2_recipe_json(
     missing: list[str] = []
     mismatch: list[str] = []
     notes: list[str] = []
+
+    # A working-catalog run has the automatic recipe, even if the canonical
+    # catalog it promoted to has the same name as an explicitly selected catalog.
+    catalog_provenance = recipe_json.get("working_catalog_provenance")
+    if recipe_json.get("automatic_gaia_catalog") is True or isinstance(
+        catalog_provenance, Mapping
+    ):
+        if not isinstance(catalog_provenance, Mapping) or "magnitude_limit" not in catalog_provenance:
+            missing.append("missing:working_catalog_provenance.magnitude_limit")
+        elif catalog_provenance["magnitude_limit"] is not None:
+            mismatch.append("working_catalog_provenance.magnitude_limit:expected=null")
+        required_values += (
+            (
+                "quality_policy.require_detection_support_effective",
+                quality_policy.get("require_detection_support_effective"),
+                False,
+            ),
+        )
+
     for name, actual, expected in required_values:
         if actual is None:
             missing.append(f"missing:{name}")

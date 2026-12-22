@@ -1,5 +1,7 @@
+import inspect
 import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +19,6 @@ from grandgousier.archive.auto_process import (
     _classify_science_status,
     _default_auto_catalog_name,
     _effective_auto_catalog_max_radius_deg,
-    _effective_auto_catalog_mag_limit,
     _format_calibration_prefix,
     _inspect_existing_catalog,
     _merge_current_series_ids,
@@ -569,12 +570,6 @@ def test_default_auto_catalog_name_uses_detected_group_metadata(tmp_path):
     assert _default_auto_catalog_name(groups, root=tmp_path) == "auto_catalog_robophot_20240101_RoboPhotTarget_i"
 
 
-def test_auto_catalog_mag_limit_inherits_working_limit_unless_explicit():
-    assert _effective_auto_catalog_mag_limit(explicit=None, working=19.0) == pytest.approx(19.0)
-    assert _effective_auto_catalog_mag_limit(explicit=18.0, working=19.0) == pytest.approx(18.0)
-    assert _effective_auto_catalog_mag_limit(explicit=None, working=None) is None
-
-
 def test_auto_catalog_radius_default_is_master_aware():
     master = [SimpleNamespace(profile_name="MASTER", instrument="MASTER")]
     robophot = [SimpleNamespace(profile_name="RoboPhot", instrument="APM-RoboPhot")]
@@ -732,6 +727,358 @@ def _auto_series(series_id, field_id):
     }
 
 
+def _complete_fetch_counts(rows):
+    return {
+        "logical_queries": 1,
+        "physical_parts": 1,
+        "provider_attempts": 1,
+        "rows_received": rows,
+        "coverage_complete": True,
+        "partial_rows_discarded": False,
+    }
+
+
+def _install_working_tap_responses(monkeypatch, gaia_query, *responses):
+    calls = []
+
+    def launch_for(name, response):
+        def launch(query, *, maxrec, dump_to_file, output_format):
+            calls.append((name, query, maxrec, dump_to_file, output_format))
+            return gaia_query._StaticTapJob(response)
+        return launch
+
+    def forbid_network(*_args, **_kwargs):
+        pytest.fail("a synthetic test attempted real HTTP")
+
+    for name in ("get", "post"):
+        monkeypatch.setattr(gaia_query.requests, name, forbid_network)
+    monkeypatch.setattr(
+        gaia_query, "_build_gaia_working_catalog_providers",
+        lambda _timeout: [
+            gaia_query._GaiaTapProvider(
+                name=name, client=SimpleNamespace(launch_job_async=launch_for(name, response))
+            )
+            for name, response in responses
+        ],
+    )
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_g", "expected_working_g", "expect_neighbors_proven"),
+    [
+        ({}, None, 19.0, True),
+        ({"auto_catalog_mag_limit": 18.0}, 18.0, 19.0, False),
+        ({"working_catalog_mag_limit": None}, None, None, True),
+        ({"auto_catalog_margin_arcmin": 0.01}, None, 19.0, False),
+    ],
+)
+def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
+    monkeypatch, tmp_path, options, expected_g, expected_working_g, expect_neighbors_proven,
+):
+    from grandgousier.pipeline import runner
+
+    source_path, gaia, *_ = _install_auto_field_harness(
+        monkeypatch, tmp_path, [_auto_series(1, 10)], {1: [101]}
+    )
+    rows = [dict(source_id="9007199254740993", ra=0.0101, dec=0.0, phot_g_mean_mag=15.0)]
+    if expected_g is None:
+        rows.extend([
+            dict(source_id="9007199254740995", ra=0.011, dec=0.0, phot_g_mean_mag=21.0),
+            dict(source_id="9007199254740997", ra=0.012, dec=0.0, phot_g_mean_mag=None),
+        ])
+    calls = _install_working_tap_responses(
+        monkeypatch, gaia,
+        ("fake_votable", gaia._TapResponse(rows=rows, format="votable", complete=True, query_status="OK")),
+    )
+    seen_configs = []
+
+    def check_runner_config(session, config, *, working_catalog, working_catalog_provenance, **_):
+        assert isinstance(config, runner.FieldPipelineConfig)
+        runner._validate_working_catalog_request(config, working_catalog)
+        assert config.astrometric_centering_algorithm == "gaia_wcs_com_v1"
+        assert config.working_catalog_mag_limit == expected_working_g
+        assert config.max_working_sources_per_frame == 2000
+        assert working_catalog.source_ids.tolist() == [row["source_id"] for row in rows]
+        # The real runner uses a JSON round trip before testing the live scope.
+        proof = runner._json_safe_working_catalog_provenance(working_catalog_provenance)
+        assert proof is not working_catalog_provenance
+        assert proof["magnitude_limit"] == expected_g
+        assert proof["coverage_complete"] is True
+        proves = runner._working_catalog_neighbor_completeness_proven
+        assert proves(
+            working_catalog, proof, field_id=10, selected_frame_ids=[101]
+        ) is expect_neighbors_proven
+        assert not proves(working_catalog, proof, field_id=10, selected_frame_ids=[102])
+        assert not proves(working_catalog, proof, field_id=20, selected_frame_ids=[101])
+        for key in ("magnitude_limit", "footprint_sha256", "physical_parts"):
+            missing = {name: value for name, value in proof.items() if name != key}
+            assert not proves(working_catalog, missing, field_id=10, selected_frame_ids=[101])
+        assert not proves(
+            working_catalog,
+            {**proof, "footprint_sha256": "obsolete"},
+            field_id=10,
+            selected_frame_ids=[101],
+        )
+        # An otherwise compatible persisted proof cannot authorize a new object
+        # with the same rows, because it was not the live acquisition.
+        with gaia.GaiaWorkingCatalog(rows) as reconstructed:
+            assert not proves(reconstructed, proof, field_id=10, selected_frame_ids=[101])
+        seen_configs.append(config)
+        return _fake_pipeline_result()
+
+    monkeypatch.setattr(auto_process_module, "run_field_pipeline", check_runner_config)
+    result = process_archive_path(
+        FakeSession(), root=tmp_path, exact_paths=[source_path], series_ids=[1],
+        execute=True, make_light_curve_summary=False, **options,
+    )
+    assert result.processed_series_ids == [1]
+    assert len(seen_configs) == 1
+    [(_provider, query, maxrec, dump_to_file, output_format)] = calls
+    assert (maxrec, dump_to_file, output_format) == (50_000, False, "votable")
+    assert "SELECT source_id, ra, dec, phot_g_mean_mag" in query
+    assert "TOP" not in query.upper()
+    assert "CONTAINS(POINT" in query
+    if expected_g is None:
+        assert "phot_g_mean_mag <=" not in query
+    else:
+        assert f"phot_g_mean_mag <= {expected_g:g}" in query
+    row = result.catalog_results[0]
+    assert row["mag_limit"] == expected_g
+    assert row["working_catalog_mag_limit"] == expected_working_g
+    assert (row["logical_queries"], row["physical_parts"], row["provider_attempts"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_auto_catalog_does_not_treat_unproven_csv_as_complete(monkeypatch, tmp_path, fallback):
+    source_path, gaia, *_ = _install_auto_field_harness(
+        monkeypatch, tmp_path, [_auto_series(1, 10)], {1: [101]}
+    )
+    rows = [dict(source_id="42", ra=0.01, dec=0.0, phot_g_mean_mag=15.0)]
+    providers = [
+        ("csv_without_proof", gaia._TapResponse(rows=rows, format="csv", complete=True, query_status="OK"))
+    ]
+    if fallback:
+        providers.append((
+            "votable_ok", gaia._TapResponse(rows=rows, format="votable", complete=True, query_status="OK")
+        ))
+    calls = _install_working_tap_responses(monkeypatch, gaia, *providers)
+    pipelines = []
+    monkeypatch.setattr(
+        auto_process_module, "run_field_pipeline",
+        lambda *_args, **_kwargs: pipelines.append(True) or _fake_pipeline_result(),
+    )
+    result = process_archive_path(
+        FakeSession(), root=tmp_path, exact_paths=[source_path], series_ids=[1],
+        execute=True, make_light_curve_summary=False, allow_empty_catalog=True,
+    )
+    row = result.catalog_results[0]
+    provenance = row["working_catalog_provenance"]
+    assert (row["logical_queries"], row["physical_parts"], row["provider_attempts"]) == (
+        1, 1, len(providers)
+    )
+    assert len(calls) == len(providers)
+    assert bool(pipelines) is fallback
+    assert provenance["fetch_complete"] is fallback
+    assert provenance["coverage_complete"] is fallback
+    if not fallback:
+        assert result.status == "FAILED_PRECONDITION_CATALOG"
+        assert provenance["partial_rows_discarded"] is True
+
+
+@pytest.mark.parametrize(
+    ("db_status", "action"), [("NEW", "RUN_NEW"), ("INCOMPLETE", "RESUME_INCOMPLETE")]
+)
+def test_orchestration_execute_binds_and_records_real_stage2_recipe(
+    monkeypatch, tmp_path, db_status, action
+):
+    from grandgousier.db import session as db_session
+    from grandgousier.interseries import planning
+    from grandgousier.orchestration import field_archive
+    from grandgousier.pipeline import runner
+    from grandgousier.pipeline.recipe_contracts import assess_stage2_recipe_json
+
+    frame_ids = list(range(101, 111))
+    _, gaia, *_ = _install_auto_field_harness(
+        monkeypatch, tmp_path, [_auto_series(1, 10)], {1: frame_ids}
+    )
+    detected = [
+        SimpleNamespace(
+            path=str(tmp_path / f"{frame_id}.fits"), date_obs=datetime(2024, 1, 2, tzinfo=timezone.utc),
+            site="KAO", object_name="synthetic", filter_name="V",
+        )
+        for frame_id in frame_ids
+    ]
+    expected_paths = tuple(item.path for item in detected)
+    resume_ids = [1] if db_status == "INCOMPLETE" else []
+    monkeypatch.setattr(auto_process_module, "scan_archive_path", lambda *_a, **_k: (detected, [], []))
+    monkeypatch.setattr(
+        auto_process_module, "select_persisted_science_frames",
+        lambda *_a, **_k: SimpleNamespace(
+            selected_frame_ids=[] if resume_ids else frame_ids, rows=[], summary={}
+        ),
+    )
+    monkeypatch.setattr(
+        auto_process_module, "_frame_ids_by_instrument_unit",
+        lambda _session, ids: {4: ids} if ids else {},
+    )
+    monkeypatch.setattr(
+        auto_process_module, "build_field_series",
+        lambda *_a, **_k: SimpleNamespace(
+            rows=[{"series_id": 1, "status": "READY"}], summary=lambda: {},
+            observation_selection_rows=[],
+        ),
+    )
+
+    class SessionDouble(FakeSession):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(db_session, "make_session_factory", lambda _url: SessionDouble)
+    monkeypatch.setattr(planning, "build_interseries_plan", lambda *_a, **_k: SimpleNamespace(series=[]))
+    monkeypatch.setattr(
+        field_archive, "_inspect_batch_db_state",
+        lambda *_a, **_k: {
+            "status": db_status, "indexed_files": len(frame_ids) if resume_ids else 0,
+            "series_ids": resume_ids, "resume_series_ids": resume_ids, "reason": None,
+        },
+    )
+    monkeypatch.setattr(field_archive, "_series_ids_by_archive_path", lambda *_a, **_k: {})
+    monkeypatch.setattr(
+        runner, "load_series_selection",
+        lambda _session, series_id: dict(_auto_series(series_id, 10), frame_ids=frame_ids),
+    )
+    _install_working_tap_responses(
+        monkeypatch, gaia,
+        ("votable", gaia._TapResponse(
+            rows=[dict(source_id="42", ra=0.01, dec=0.0, phot_g_mean_mag=15.0)],
+            format="votable", complete=True, query_status="OK",
+        )),
+    )
+    handoffs = []
+    recipes = []
+
+    def bind_and_run(session, **kwargs):
+        inspect.signature(process_archive_path).bind(session, **kwargs)
+        handoffs.append(kwargs)
+        return process_archive_path(session, **kwargs)
+
+    def capture_at_recipe_insert(_session, **values):
+        recipes.append(json.loads(json.dumps(values["recipe_json"])))
+        raise RuntimeError("synthetic stop at recipe write boundary")
+
+    monkeypatch.setattr(auto_process_module, "process_archive_path", bind_and_run)
+    monkeypatch.setattr(runner, "_insert_pipeline_run", capture_at_recipe_insert)
+    result = field_archive.run_field_archive_workflow(
+        database_url=None, processed_root=tmp_path, field_id=10, catalog_name="gaia_dr3",
+        policies=[field_archive.parse_stage3_policy("V:15:76")], execute=True,
+        out_root=tmp_path / "reports",
+    )
+    assert result.status == "FAILED_STAGE2"  # deliberate stop before science or writes
+    assert result.batches[0]["action"] == action
+    [handoff] = handoffs
+    assert handoff["exact_paths"] == expected_paths
+    assert handoff["resume_series_ids"] == resume_ids
+    assert handoff["catalog_name"] is None
+    [recipe] = recipes
+    assert recipe["frame_ids"] == frame_ids
+    assert recipe["field_id"] == 10
+    assert recipe["astrometric_centering_algorithm"] == "gaia_wcs_com_v1"
+    assert recipe["local_com_max_shift_pix"] == 2.0
+    assert recipe["frame_shift_min_matches"] == 20
+    assert recipe["max_working_sources_per_frame"] == 2000
+    policy = recipe["quality_policy"]
+    assert policy["detection_branch_requested"] is True
+    assert policy["require_detection_support_requested"] is None
+    assert policy["require_detection_support_effective"] is False
+    assert policy["astrometric_centering"]["neighbor_completeness_proven"] is True
+    assert recipe["working_catalog_provenance"]["magnitude_limit"] is None
+    assert assess_stage2_recipe_json(recipe).ready
+
+
+@pytest.mark.parametrize(
+    ("catalog_name", "requested_branch", "requested_support", "effective_branch", "veto"),
+    [
+        (None, False, None, True, False),
+        (None, False, True, True, True),
+        (None, False, False, True, False),
+        ("gaia_dr3", False, None, False, False),
+        ("gaia_dr3", True, None, True, True),
+    ],
+)
+def test_archive_detection_policy_drives_summary_fallback_without_changing_other_flags(
+    monkeypatch, tmp_path, catalog_name, requested_branch, requested_support, effective_branch, veto
+):
+    from grandgousier.pipeline import runner
+
+    source_path, gaia, *_ = _install_auto_field_harness(
+        monkeypatch, tmp_path, [_auto_series(1, 10)], {1: [101]}
+    )
+    calls = _install_working_tap_responses(
+        monkeypatch, gaia,
+        ("votable", gaia._TapResponse(
+            rows=[dict(source_id="42", ra=0.01, dec=0.0, phot_g_mean_mag=15.0)],
+            format="votable", complete=True, query_status="OK",
+        )),
+    )
+    monkeypatch.setattr(
+        auto_process_module, "_inspect_existing_catalog",
+        lambda *_a, **_k: {"status": "DONE", "inserted_or_updated": 1},
+    )
+    pipeline_flags = []
+
+    def pipeline(_session, config, **kwargs):
+        assert config.require_detection_support is requested_support
+        assert config.detection_branch_requested is requested_branch
+        assert config.skip_detection is (not effective_branch)
+        assert config.skip_catalog_frame_match is False
+        assert config.skip_detection_catalog_match is (not effective_branch)
+        assert config.target_source_id is None
+        assert config.target_object_id is None
+        assert (config.target_ra_deg, config.target_dec_deg) == (None, None)
+        assert ("working_catalog" in kwargs) is (catalog_name is None)
+        pipeline_flags.append(
+            runner._science_reject_flags(config, runner._effective_require_detection_support(config))
+        )
+        # Leave quality_policy empty to exercise the archive fallback.
+        output = _fake_pipeline_result()
+        output.calibration_names = {"science": "synthetic"}
+        return output
+
+    summary_flags = []
+
+    def summary(_session, *, reject_flags, **_kwargs):
+        summary_flags.append(reject_flags)
+        return SimpleNamespace(total_points=1, accepted_points=1, rejected_points=0, n_objects=1)
+
+    monkeypatch.setattr(auto_process_module, "run_field_pipeline", pipeline)
+    monkeypatch.setattr(auto_process_module, "build_light_curve_summary", summary)
+    result = process_archive_path(
+        FakeSession(), root=tmp_path, exact_paths=[source_path], series_ids=[1], out_root=None,
+        execute=True, catalog_name=catalog_name, photometry_estimator="circular",
+        enable_detection_branch=requested_branch, require_detection_support=requested_support,
+        enable_photometric_frame_qc=True,
+    )
+    assert len(calls) == (1 if catalog_name is None else 0)
+    [flags] = pipeline_flags
+    assert summary_flags == [flags]
+    assert "PHOTOMETRIC_FRAME_BAD" in flags
+    for flag in ("NO_DETECTION_SUPPORT", "WEAK_DETECTION_SUPPORT"):
+        assert (flag in flags) is veto
+    policy = result.light_curve_summaries[0]["quality_policy"]
+    assert policy == result.pipeline_results[0]["quality_policy"]
+    assert policy["detection_branch_requested"] is requested_branch
+    assert policy["source_detection_requested"] is requested_branch
+    assert policy["source_detection_effective"] is effective_branch
+    assert policy["catalog_frame_projection_effective"] is True
+    assert policy["detection_catalog_matching_effective"] is effective_branch
+    assert policy["require_detection_support_requested"] is requested_support
+    assert policy["require_detection_support_effective"] is veto
+
+
 def test_mixed_new_and_resume_uses_exact_field_union_without_ready_or_other_field_frames(
     monkeypatch, tmp_path
 ):
@@ -798,7 +1145,7 @@ def test_mixed_new_and_resume_uses_exact_field_union_without_ready_or_other_fiel
                     "phot_g_mean_mag": 15.0,
                 }
             ]
-        ), {"logical_queries": 1, "rows_received": 1}
+        ), _complete_fetch_counts(1)
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
     pipeline_series_ids = []
@@ -934,7 +1281,7 @@ def test_auto_gaia_field_union_uses_only_selected_frames_for_each_field(
                     "phot_g_mean_mag": 15.0,
                 }
             ]
-        ), {"logical_queries": 1, "rows_received": 1}
+        ), _complete_fetch_counts(1)
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
     monkeypatch.setattr(
@@ -957,7 +1304,9 @@ def test_auto_gaia_field_union_uses_only_selected_frames_for_each_field(
 
 
 def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(monkeypatch, tmp_path):
-    series_rows = [_auto_series(3, 20), _auto_series(2, 10), _auto_series(1, 10)]
+    series_rows = [
+        _auto_series(3, 20), dict(_auto_series(2, 10), filter_name="R"), _auto_series(1, 10)
+    ]
     frame_map = {1: [101], 2: [202, 999], 3: [303]}
     source_path, gaia_query, frame_queries, lifecycle, catalog_fields, exact_cone_calls = (
         _install_auto_field_harness(
@@ -1000,9 +1349,9 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
         catalogs[field_id] = catalog
         catalog_fields[id(catalog)] = field_id
         return catalog, {
-            "logical_queries": 1,
+            **_complete_fetch_counts(len(rows)),
             "physical_parts": 2 if field_id == 10 else 1,
-            "provider_attempts": 2 if field_id == 10 else 1,
+            "provider_attempts": 3 if field_id == 10 else 1,
             "provider_failures": (
                 [{"provider": "gaia_ari_async", "error": "TimeoutError: timeout"}]
                 if field_id == 10
@@ -1015,8 +1364,6 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
                 if field_id == 10
                 else []
             ),
-            "rows_received": len(rows),
-            "partial_rows_discarded": False,
         }
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
@@ -1146,14 +1493,15 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
     assert first_provenance["elapsed_seconds"] >= 0.0
     assert first_provenance["logical_acquisitions"] == 1
     assert first_provenance["margin_arcmin"] == 2.0
-    assert first_provenance["magnitude_limit"] == 19.0
+    assert first_provenance["magnitude_limit"] is None
+    assert result.catalog_results[0]["working_catalog_mag_limit"] == 19.0
     assert first_provenance["max_radius_deg"] == 1.0
     assert first_provenance["maxrec"] == 50000
     assert first_provenance["fetch_status"] == "SUCCEEDED_COMPLETE"
     assert first_provenance["fetch_complete"] is True
     assert first_provenance["logical_queries"] == 1
     assert first_provenance["physical_parts"] == 2
-    assert first_provenance["provider_attempts"] == 2
+    assert first_provenance["provider_attempts"] == 3
     assert first_provenance["provider_failures"] == 1
     assert first_provenance["overflow_splits"] == 1
     assert first_provenance["rows_received"] == 3
@@ -1248,7 +1596,7 @@ def test_auto_working_catalog_closes_after_pipeline_failure(monkeypatch, tmp_pat
         )
         catalog_fields[id(catalog)] = 10
         created.append(catalog)
-        return catalog, {"logical_queries": 1, "rows_received": 1}
+        return catalog, _complete_fetch_counts(1)
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
     session = _WorkingCatalogPersistenceSession()
@@ -1344,12 +1692,9 @@ def test_auto_working_catalog_closes_on_catalog_precondition_early_return(monkey
 
     async def empty_fetch(_cones, **_kwargs):
         return empty_catalog, {
-            "logical_queries": 1,
-            "physical_parts": 1,
-            "provider_attempts": 1,
+            **_complete_fetch_counts(0),
             "provider_failures": [],
             "overflow_splits": 0,
-            "rows_received": 0,
         }
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", empty_fetch)
@@ -1460,12 +1805,9 @@ def test_transient_gaia_reference_callback_waits_for_selected_persisted_identiti
         )
         catalog_fields[id(catalog)] = 10
         return catalog, {
-            "logical_queries": 1,
-            "physical_parts": 1,
-            "provider_attempts": 1,
+            **_complete_fetch_counts(1),
             "provider_failures": [],
             "overflow_splits": 0,
-            "rows_received": 1,
         }
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
@@ -2131,7 +2473,7 @@ class _OfflineEvidenceSession(FakeSession):
 
 
 def _offline_reuse_evidence(monkeypatch, tmp_path, **overrides):
-    from grandgousier.catalogs import gaia_query
+    from grandgousier.astrometry.gaia_wcs_com import GAIA_WCS_COM_ALGORITHM
     from grandgousier.db.detection_runs import (
         CATALOG_MATCH_RUN,
         SOURCE_DETECTION_RUN,
@@ -2139,6 +2481,7 @@ def _offline_reuse_evidence(monkeypatch, tmp_path, **overrides):
         detection_run_fingerprint,
     )
     from grandgousier.photometry.source_detection import DEFAULT_ALGORITHM
+    from grandgousier.pipeline.recipe_contracts import CURRENT_PIPELINE_RECIPE_VERSION
     from grandgousier.quality.detection_catalog_qc import MATCH_ALGORITHM
 
     source_path, gaia_query, _frame_queries, _lifecycle, _catalog_fields, _cone_calls = (
@@ -2148,6 +2491,7 @@ def _offline_reuse_evidence(monkeypatch, tmp_path, **overrides):
     )
     cone = (0.0101, 0.0, 0.1 + 2.0 / 60.0)
     provenance = {
+        **_complete_fetch_counts(1),
         "provenance_version": 1,
         "field_id": 10,
         "field_frame_count": 1,
@@ -2165,18 +2509,22 @@ def _offline_reuse_evidence(monkeypatch, tmp_path, **overrides):
             list(gaia_query.GAIA_WORKING_CATALOG_COLUMNS)
         ),
         "margin_arcmin": 2.0,
-        "magnitude_limit": 19.0,
+        "magnitude_limit": None,
         "max_radius_deg": 1.0,
         "maxrec": 50000,
         "fetch_status": "SUCCEEDED_COMPLETE",
         "fetch_complete": True,
-        "partial_rows_discarded": False,
+        "new_source_search_performed": True,
         "unique_sources": 1,
         "working_catalog_sources": 1,
     }
     provenance.update(overrides.get("provenance", {}))
+    for key in overrides.get("omit_provenance", ()):
+        del provenance[key]
 
     recipe = {
+        "recipe_version": CURRENT_PIPELINE_RECIPE_VERSION,
+        "astrometric_centering_algorithm": GAIA_WCS_COM_ALGORITHM,
         "catalog_name": "gaia_dr3",
         "field_id": 10,
         "series_id": 1,
@@ -2257,6 +2605,8 @@ def _offline_reuse_evidence(monkeypatch, tmp_path, **overrides):
             catalog_name="gaia_dr3",
         ),
     }
+    if "match_fingerprint" in overrides:
+        match_run["fingerprint"] = overrides["match_fingerprint"]
     steps = [
         {
             "pipeline_run_id": 100,
@@ -2493,8 +2843,10 @@ def _run_offline_reuse(
     target_source_id=None,
     evidence_overrides=None,
     allow_empty_catalog=False,
+    tap_mag_limit=None,
 ):
     from grandgousier.catalogs import gaia_query
+    from grandgousier.pipeline import runner
 
     source_path, _gaia_query, session = _offline_reuse_evidence(
         monkeypatch, tmp_path, **(evidence_overrides or {})
@@ -2517,6 +2869,13 @@ def _run_offline_reuse(
         working_catalog_promoted_source_ids,
         working_catalog_run_ids_by_series,
     ):
+        runner._validate_working_catalog_request(config, working_catalog)
+        assert not runner._working_catalog_neighbor_completeness_proven(
+            working_catalog, working_catalog_provenance, field_id=10,
+            selected_frame_ids=config.frame_ids,
+        )
+        assert config.automatic_gaia_catalog is True
+        assert runner._effective_require_detection_support(config) is False
         observed.append(
             {
                 "source_ids": [str(value) for value in working_catalog.source_ids],
@@ -2535,6 +2894,7 @@ def _run_offline_reuse(
         execute=True,
         make_light_curve_summary=False,
         auto_catalog_query=False,
+        auto_catalog_mag_limit=tap_mag_limit,
         allow_empty_catalog=allow_empty_catalog,
         target_source_id=target_source_id,
     )
@@ -2553,6 +2913,8 @@ def test_offline_gaia_reuse_uses_only_completed_scoped_match_identities(
     assert result.catalog_results[0]["new_source_search_performed"] is False
     assert result.catalog_results[0]["coverage_complete"] is False
     assert result.catalog_results[0]["per_frame_match_coverage_complete"] is True
+    row = result.catalog_results[0]
+    assert (row["logical_queries"], row["physical_parts"], row["provider_attempts"]) == (0, 0, 0)
     assert result.catalog_results[0]["working_catalog_provenance"][
         "new_source_search_performed"
     ] is False
@@ -2577,7 +2939,14 @@ def test_second_offline_gaia_reuse_accepts_matching_online_and_offline_history(
     result, observed, session = _run_offline_reuse(
         monkeypatch,
         tmp_path,
-        evidence_overrides={"prior_offline_runs": [{}]},
+        evidence_overrides={
+            "provenance": {"series_selection_count": 1, "field_acquisition_unique_identity_count": 1},
+            "prior_offline_runs": [{
+                "provenance_changes": {
+                    "series_selection_count": 2, "field_acquisition_unique_identity_count": None
+                }
+            }],
+        },
     )
 
     assert result.status == "DONE_WITH_WARNINGS"
@@ -2664,6 +3033,41 @@ def test_offline_gaia_reuse_refuses_incompatible_matcher_configuration(
     assert result.catalog_results[0]["refusal_reason"] == (
         "PIPELINE_CONFIGURATION_MISMATCH"
     )
+
+
+@pytest.mark.parametrize(
+    ("evidence_overrides", "expected_reason"),
+    [
+        ({"omit_provenance": ["magnitude_limit"]}, "QUERY_PROVENANCE_MISMATCH"),
+        ({"provenance": {"magnitude_limit": 19.0}}, "QUERY_PROVENANCE_MISMATCH"),
+        ({"omit_provenance": ["unique_sources", "working_catalog_sources"]},
+         "FETCH_PROVENANCE_INCOMPLETE"),
+        ({"provenance": {"coverage_complete": False}}, "FETCH_PROVENANCE_INCOMPLETE"),
+        ({"recipe": {"astrometric_centering_algorithm": "obsolete"}},
+         "PIPELINE_CONFIGURATION_MISMATCH"),
+        ({"match_fingerprint": "obsolete"}, "NO_COMPATIBLE_COMPLETED_MATCH_RUN"),
+    ],
+)
+def test_offline_gaia_reuse_refuses_missing_null_and_stale_evidence(
+    monkeypatch, tmp_path, evidence_overrides, expected_reason
+):
+    result, observed, _ = _run_offline_reuse(
+        monkeypatch, tmp_path, evidence_overrides=evidence_overrides,
+    )
+    assert observed == []
+    assert result.status == "FAILED_PRECONDITION_CATALOG"
+    assert result.catalog_results[0]["refusal_reason"] == expected_reason
+    assert result.catalog_results[0]["logical_queries"] == 0
+
+
+def test_offline_gaia_reuse_accepts_matching_explicit_tap_limit(monkeypatch, tmp_path):
+    result, observed, _ = _run_offline_reuse(
+        monkeypatch, tmp_path, tap_mag_limit=18.0,
+        evidence_overrides={"provenance": {"magnitude_limit": 18.0}},
+    )
+    assert result.processed_series_ids == [1]
+    assert observed[0]["provenance"]["magnitude_limit"] == 18.0
+    assert observed[0]["provenance"]["coverage_complete"] is False
 
 
 @pytest.mark.parametrize("allow_empty_catalog", [False, True])

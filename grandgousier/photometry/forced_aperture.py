@@ -689,7 +689,10 @@ def run_forced_aperture_photometry(
                 # accepted matches can still support the guarded frame translation.
                 nearest_neighbor_by_source_id = {}
         center_refinements = build_gaia_wcs_com_refinements(
-            prefetched_links,
+            {
+                frame_id: [link for link, _source in frame_links]
+                for frame_id, frame_links in prefetched_links.items()
+            },
             current_matches,
             {int(frame.frame_id): frame for frame in frames},
             candidate_pair_evidence_by_frame=candidate_pair_evidence_by_frame,

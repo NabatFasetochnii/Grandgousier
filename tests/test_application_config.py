@@ -162,6 +162,28 @@ stage3_policies: ["V:15:88"]
     assert config.stage3_policies[0].reference_series_id == 88
 
 
+@pytest.mark.parametrize("example", [
+    "docs/examples/field_archive_job.yaml",
+    "grandgousier/resources/configs/grandgousier.example.yaml",
+])
+def test_field_archive_examples_use_gaia_without_database_specific_ids(example):
+    path = Path(__file__).resolve().parents[1] / example
+    mapping = field_archive_mapping(read_config_file(path))
+    assert "field_id" not in mapping
+    config = FieldArchiveJobConfig.from_sources(
+        config_file=path, overrides={"field_id": 7}, environ={},
+    )
+    assert config.workflow_kwargs()["catalog_name"] == "gaia_dr3"
+    assert config.field_id == 7
+    assert not config.execute
+    assert config.resume
+    assert not config.control_object_ids
+    assert [(policy.filter_name, policy.min_common_objects) for policy in config.stage3_policies] == [
+        ("V", 15), ("R", 20),
+    ]
+    assert all(policy.reference_series_id is None for policy in config.stage3_policies)
+
+
 def test_get_settings_overlays_explicit_application_config(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("GRANDGOUSIER_LOG_LEVEL", "INFO")
     path = tmp_path / "app.json"

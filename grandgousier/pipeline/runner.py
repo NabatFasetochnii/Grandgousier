@@ -9,7 +9,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
@@ -20,6 +20,10 @@ from grandgousier.pipeline.provenance import summarize_candidate_ensemble_exclus
 from grandgousier.pipeline.candidate_ensemble_policy import (
     apply_candidate_ensemble_growth_policy,
     normalize_candidate_ensemble_growth_policy,
+)
+from grandgousier.pipeline.recipe_contracts import (
+    CURRENT_PIPELINE_RECIPE_VERSION,
+    validate_astrometric_centering_algorithm,
 )
 
 from grandgousier.artifacts.registry import (
@@ -118,7 +122,7 @@ from grandgousier.archive.fields_series import (
 )
 
 
-PIPELINE_RECIPE_VERSION = "field_pipeline_v10"
+PIPELINE_RECIPE_VERSION = CURRENT_PIPELINE_RECIPE_VERSION
 NO_USABLE_FRAMES_STATUS = "DONE_NO_SCIENCE_FRAMES"
 FAILED_PRECONDITION_ENSEMBLE_STATUS = "FAILED_PRECONDITION_ENSEMBLE"
 
@@ -454,6 +458,9 @@ class FieldPipelineConfig:
     no_file_log: bool = False
     command_json: dict[str, Any] = field(default_factory=dict)
     environment_json: dict[str, Any] = field(default_factory=dict)
+    automatic_gaia_catalog: bool = False
+    detection_branch_requested: bool | None = None
+    source_detection_requested: bool | None = None
 
 
 def _check_open_series_admission(session: Session, config: FieldPipelineConfig) -> None:
@@ -544,7 +551,7 @@ def _working_catalog_neighbor_completeness_proven(
     provenance: dict[str, Any] | None,
     *,
     field_id: int | None,
-    selected_frame_count: int,
+    selected_frame_ids: Iterable[int],
     crowded_arcsec: float | None = None,
     blended_arcsec: float | None = None,
 ) -> bool:
@@ -571,17 +578,6 @@ def _working_catalog_neighbor_completeness_proven(
     ):
         return False
 
-    selected_count = _optional_int(selected_frame_count)
-    field_frame_count = _optional_int(provenance.get("field_frame_count"))
-    unique_source_count = _optional_int(provenance.get("unique_sources"))
-    if (
-        selected_count is None
-        or selected_count <= 0
-        or field_frame_count is None
-        or field_frame_count < selected_count
-        or unique_source_count != len(working_catalog)
-    ):
-        return False
     return (
         provenance.get("catalog_name") == "gaia_dr3"
         and provenance.get("query_mode") == "field_union"
@@ -590,10 +586,13 @@ def _working_catalog_neighbor_completeness_proven(
         and provenance.get("coverage_complete") is True
         and provenance.get("new_source_search_performed") is True
         and provenance.get("partial_rows_discarded") is False
-        and provenance.get("magnitude_limit") is None
+        and "magnitude_limit" in provenance
+        and provenance["magnitude_limit"] is None
         and provenance.get("reuse_mode") is None
         and field_id is not None
-        and _optional_int(provenance.get("field_id")) == int(field_id)
+        and provenance.get("field_id") == field_id
+        and working_catalog._covers_online_frames(selected_frame_ids, provenance)
+        and provenance.get("unique_sources") == len(working_catalog)
     )
 
 
@@ -605,18 +604,6 @@ def _optional_float(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
-
-
-def _optional_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        result = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if value != result and str(value).strip() != str(result):
-        return None
-    return result
 
 
 def _astrometric_centering_policy(
@@ -905,11 +892,7 @@ def _run_field_pipeline(
             "full intermediate/science measurement materialization is no longer supported "
             "by the normal pipeline"
         )
-    if config.astrometric_centering_algorithm != GAIA_WCS_COM_ALGORITHM:
-        raise ValueError(
-            "astrometric_centering_algorithm must be "
-            f"{GAIA_WCS_COM_ALGORITHM!r}"
-        )
+    validate_astrometric_centering_algorithm(config.astrometric_centering_algorithm)
 
     if config.enable_spatial_ensemble and config.enable_photometric_frame_qc:
         raise ValueError(
@@ -1012,14 +995,15 @@ def _run_field_pipeline(
         working_catalog,
         working_catalog_provenance,
         field_id=field_id,
-        selected_frame_count=len(selected_frame_ids),
+        selected_frame_ids=selected_frame_ids,
         crowded_arcsec=config.crowded_arcsec,
         blended_arcsec=config.blended_arcsec,
     )
     centering_policy = _astrometric_centering_policy(
         config, neighbor_completeness_proven=neighbor_completeness_proven
     )
-    require_detection_support_effective = _effective_require_detection_support(config)
+    detection_policy = _detection_quality_policy(config)
+    require_detection_support_effective = detection_policy["require_detection_support_effective"]
     recipe = _to_jsonable(asdict(config))
     recipe["recipe_version"] = PIPELINE_RECIPE_VERSION
     recipe["calibration_names"] = calibration_names
@@ -1045,11 +1029,9 @@ def _run_field_pipeline(
         ),
         "random_error_telescope_aperture_m": config.photometry_telescope_aperture_m,
         "random_error_site_altitude_m": config.photometry_site_altitude_m,
-        "detection_branch_enabled": _detection_branch_enabled(config),
+        **detection_policy,
         "psf_field_diagnostics_enabled": config.enable_psf_field_diagnostics,
         "psf_field_diagnostics_algorithm": "second_moments_spatial_v1",
-        "require_detection_support_requested": config.require_detection_support,
-        "require_detection_support_effective": require_detection_support_effective,
         "target_source_id": config.target_source_id,
         "target_object_id": config.target_object_id,
         "target_ra_deg": config.target_ra_deg,
@@ -3246,6 +3228,7 @@ def _run_field_pipeline(
                 color_calibration_enabled_effective=color_calibration_enabled_effective,
                 color_calibration_skip_reason=color_calibration_skip_reason,
             )
+            result.quality_policy["astrometric_centering"] = dict(centering_policy)
         if working_catalog_provenance is not None:
             result.quality_policy[
                 "working_catalog_provenance"
@@ -3977,7 +3960,32 @@ def _detection_branch_enabled(config: FieldPipelineConfig) -> bool:
 def _effective_require_detection_support(config: FieldPipelineConfig) -> bool:
     if config.require_detection_support is not None:
         return bool(config.require_detection_support)
+    if config.automatic_gaia_catalog:
+        # Matching selects Gaia identities; missing support is diagnostic, not a veto.
+        return False
     return _detection_branch_enabled(config)
+
+
+def _detection_quality_policy(config: FieldPipelineConfig) -> dict[str, Any]:
+    policy = {
+        "detection_branch_enabled": _detection_branch_enabled(config),
+        "require_detection_support_requested": config.require_detection_support,
+        "require_detection_support_effective": _effective_require_detection_support(config),
+    }
+    if config.detection_branch_requested is not None:
+        policy.update(
+            {
+                "automatic_gaia_catalog": config.automatic_gaia_catalog,
+                "detection_branch_requested": config.detection_branch_requested,
+                "source_detection_requested": config.source_detection_requested,
+                "source_detection_effective": not config.skip_detection,
+                "catalog_frame_projection_requested": True,
+                "catalog_frame_projection_effective": not config.skip_catalog_frame_match,
+                "detection_catalog_matching_requested": config.detection_branch_requested,
+                "detection_catalog_matching_effective": not config.skip_detection_catalog_match,
+            }
+        )
+    return policy
 
 
 def _forced_photometry_failure_counts(payload: dict[str, Any]) -> dict[str, int]:
@@ -4362,13 +4370,11 @@ def _quality_policy_summary(
         "residual_noise_floor_summary_json": error_validation_result.get("residual_floor_summary_json"),
         "residual_noise_floor_objects_csv": error_validation_result.get("residual_floor_objects_csv"),
         "residual_noise_floor_frames_csv": error_validation_result.get("residual_floor_frames_csv"),
-        "detection_branch_enabled": _detection_branch_enabled(config),
+        **_detection_quality_policy(config),
         "psf_field_diagnostics_enabled": config.enable_psf_field_diagnostics,
         "psf_field_diagnostics_algorithm": "second_moments_spatial_v1",
         "detection_matching_executed": bool(match_result),
         "detection_matches_count": int(match_result.get("matched") or 0),
-        "require_detection_support_requested": config.require_detection_support,
-        "require_detection_support_effective": _effective_require_detection_support(config),
         "target_source_id": config.target_source_id,
         "target_object_id_requested": config.target_object_id,
         "target_ra_deg": config.target_ra_deg,

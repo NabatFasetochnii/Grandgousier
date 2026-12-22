@@ -8,7 +8,10 @@
 
 ## Transient Gaia working-catalog lifecycle
 - Automatic acquisition builds one bounded transient Gaia DR3 working catalog from the selected field's frame-WCS footprint union and reuses it across that field's finalized series; it is closed when the field changes or processing exits. The compact in-memory rows contain decimal-string `source_id`, ICRS `ra`/`dec`, and G magnitude. Per-field acquisition and per-series selection/promotion provenance is attached to the exact pipeline runs.
-- Only selected/used Gaia identities are promoted into canonical `gaia_dr3`; full fetched rows are not copied as the normal working representation. Compatible persisted identity/match evidence can be reused offline without a new source search; its provenance reports that distinction and does not claim complete search coverage. Reference-provider calls remain scoped to already selected/persisted identities, with ensemble calibration as fallback and no overwrite of existing outputs.
+- Automatic online acquisition uses padded spatial coverage with no TAP G filter by default. The working G ≤ 19 cut and 2,000 sources per frame in `stage3_scale_v1` limit automatic selection, not neighbor acquisition. A faint neighbor or one without a usable G can veto local centering without being selected. The TAP limit and working limit are reported separately; an explicit TAP limit is not proof of complete neighbor coverage.
+- `process-field-archive` keeps `gaia_dr3` as the planning and SCIENCE namespace and requests automatic acquisition for Stage 2. `stage1-handoff --execute` does the same for inherited `field_archive.catalog_name: gaia_dr3` or no catalog setting, using only its exact selected products. Its preflight and `--persist-only` do not invoke Stage 2. Direct `process-archive-path --catalog-name` and explicit `stage1-handoff --catalog-name` use an existing namespace even when named `gaia_dr3`; neither triggers Gaia acquisition.
+- Automatic mode enables detection, catalog projection, and matching without manual flags. Weak/no detection support remains diagnostic by default and is separate from science rejection. `process-archive-path` keeps both explicit `--require-detection-support` and `--no-require-detection-support` overrides; requested and effective settings are recorded separately.
+- Only selected/used Gaia identities are promoted into canonical `gaia_dr3`; full fetched rows are not copied as the normal working representation. `process-archive-path --no-auto-catalog-query` can reuse compatible persisted identity/match evidence without a new Gaia search; its provenance does not claim complete search coverage. Reference-provider calls remain scoped to already selected/persisted identities, with ensemble calibration as fallback and no overwrite of existing outputs.
 - Working-catalog matching compares frame-WCS detection coordinates against Gaia DR3 ICRS positions at epoch 2016.0; no proper-motion correction is applied. Promotion records the catalog-source position at epoch 2016.0 and compact G photometry. On conflict, existing proper motion, other photometry/colors, source metadata, and object links are retained. `CatalogSource` astrometry is not `Object.ra_deg`/`dec_deg`; promotion/linking does not rewrite an object's stored coordinates.
 - `gaia_wcs_com_v1` remains an explicit recipe/fingerprint policy. Local COM refinement requires unique accepted evidence from the exact current detection/match runs and complete neighbor evidence with sufficient padded-query margin; stale/ambiguous evidence falls back to an accepted frame shift and then WCS.
 
@@ -322,9 +325,55 @@ pair/triple здесь не реализованы; full science/release readine
 
 ### Internal PostgreSQL integration tests
 
-Write-enabled PostgreSQL integration tests require both `GRANDGOUSIER_TEST_DATABASE_URL` and `GRANDGOUSIER_ALLOW_TEST_DB_WRITES=1` before engine creation. The test URL can also be supplied with `--grandgousier-test-config`; this does not waive either opt-in. Before connecting, the fixture rejects a target equal to the effective `GRANDGOUSIER_DATABASE_URL` or settings target; it then checks the exact live database/server identity and protected/frozen markers. The fixture rolls back its outer transaction at teardown.
+The normal and durable PostgreSQL fixtures require an explicit
+`--grandgousier-test-config PATH` (YAML or JSON) for any connection. Declare the
+expected identity independently of the connection URL. Example with fictional
+values and no credentials:
 
-The currently pinned PostgreSQL 18 loopback target is encoded in `tests/test_stage1_handoff.py`. Without that exact target and both opt-ins, PostgreSQL tests skip or block before connecting. PostgreSQL is required; SQLite is not a substitute. These instructions do not imply PostgreSQL integration has passed.
+```yaml
+postgresql_test_identity:
+  database_name: grandgousier_it_profile_alpha
+  database_oid: 41001
+  server_version_num: 160011
+  role_name: fixture_alpha
+  server_address: "127.0.0.9"
+  server_port: 55441
+```
+
+All six keys are required; no other identity keys are accepted. The database
+name must have a nonempty suffix after `grandgousier_it_`. Name and role use
+1–63 ASCII letters, digits, underscores, dots or hyphens, starting with a
+letter, digit or underscore. The address must be a literal IPv4 or IPv6
+loopback address, without a CIDR mask or zone. OID, full `server_version_num`
+and port are integers in `1..4294967295`, `1..2147483647` and `1..65535`,
+respectively; quoted numbers and booleans are not accepted.
+
+Supply the test URL via `GRANDGOUSIER_TEST_DATABASE_URL` or an explicit
+`database.url` (alternatively `database_url`) in the same file. The explicit
+URL wins when provided; contradictory declarations are rejected. The URL must
+name the declared PostgreSQL database, role, literal loopback address and
+explicit port, with no query options. Do not inherit `PGHOSTADDR` or
+`PGSERVICE` overrides. Write-enabled tests, including the durable tests, still
+require a nonblank `GRANDGOUSIER_TEST_DATABASE_URL` **and**
+`GRANDGOUSIER_ALLOW_TEST_DB_WRITES=1` before loading config or creating an
+engine, even when the config supplies the URL.
+
+After recreating the disposable database or upgrading PostgreSQL, obtain the
+new OID and full server version number from the authorized provisioning
+record or DBA, and reconfirm the name, role and loopback endpoint against that
+independent record. Deliberately replace the stale profile before rerunning.
+Do not copy pins from the DSN, the fixture connection or a mismatch message.
+
+Before connecting, the fixtures reject protected names/roles and targets that
+match (or cannot safely be distinguished from) the configured application
+database. Each guarded connection must match the live identity, pass the
+protected/frozen policy, and have the expected transaction read-only status
+before it can provide a session. The normal fixture rolls back its outer
+transaction at teardown. The durable harness checks each connection, rolls
+back uncommitted work and does not retry cleanup after a safety stop. Connection
+diagnostics redact URLs and credentials. PostgreSQL is required for live
+integration; SQLite is not a substitute. Mock guard results do not establish
+live integration readiness.
 
 Current schema определяется SQLAlchemy ORM + managed migration ledger `schema_migrations`.
 

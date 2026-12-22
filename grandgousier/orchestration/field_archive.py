@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, Sequence
 from sqlalchemy import text
 
 from grandgousier import __version__
+from grandgousier.config import field_archive_stage2_catalog_name
 from grandgousier.observing_day import (
     DEFAULT_OBSERVING_DAY_POLICY,
     ObservingDayPolicy,
@@ -559,7 +560,7 @@ def run_field_archive_workflow(
                 archive_result = process_archive_path(
                     session,
                     root=str(root),
-                    catalog_name=None if str(catalog_name) == "gaia_dr3" else str(catalog_name),
+                    catalog_name=field_archive_stage2_catalog_name(catalog_name),
                     execute=True,
                     instrument_profile=instrument_profile,
                     recursive=False,

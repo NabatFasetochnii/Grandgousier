@@ -1,6 +1,7 @@
-processed_root: C:\master\gpx\smoke\processed
-field_id: 33
-catalog_name: auto_catalog_master_20180907_GPX_TF17_2_mixed
+processed_root: ./processed
+# Supply --field-id for the field in the current database, or set field_id here.
+# gaia_dr3 uses the automatic Gaia working catalog for Stage 2.
+catalog_name: gaia_dr3
 instrument_profile: MASTER
 # Include/exclude dates are operational dates, not UTC calendar dates.
 observing_days:
@@ -14,11 +15,9 @@ stage2_recipe: stage3_scale_v1
 stage3_policies:
   - filter: V
     min_common: 15
-    reference_series_id: 88
   - filter: R
     min_common: 20
-    reference_series_id: 89
-control_object_ids: [30112, 29786]
+# No fixed reference_series_id: the Stage-3 planner recommends an eligible anchor.
 exclude_dates: []
-out_root: reports\gpx_tf17_service
+out_root: reports/field_archive
 plot_max_points: 200

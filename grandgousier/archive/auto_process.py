@@ -34,7 +34,7 @@ from grandgousier.identity.observation import (
     ObservationIdentityMissing,
     build_frame_observation_identity,
 )
-from grandgousier.astrometry.gaia_wcs_com import GAIA_WCS_COM_POLICY
+from grandgousier.astrometry.gaia_wcs_com import GAIA_WCS_COM_ALGORITHM, GAIA_WCS_COM_POLICY
 from grandgousier.instruments.base import InstrumentProfile
 from grandgousier.io.archive_indexer import IndexResult, index_archive_paths
 from grandgousier.io.fits_header import header_to_jsonable
@@ -50,11 +50,16 @@ from grandgousier.photometry.error_model import (
     PHYSICAL_APERTURE_ERROR_MODEL,
 )
 from grandgousier.resources import instrument_profile_path
+from grandgousier.pipeline.recipe_contracts import (
+    CURRENT_PIPELINE_RECIPE_VERSION,
+    validate_astrometric_centering_algorithm,
+)
 from grandgousier.pipeline.runner import (
     FAILED_PRECONDITION_ENSEMBLE_STATUS,
     EnsemblePreconditionError,
     FieldPipelineConfig,
     PipelineRunResult,
+    _detection_quality_policy,
     run_field_pipeline,
 )
 from grandgousier.calibration.photometric_policy import (
@@ -380,6 +385,7 @@ def process_archive_path(
     no_file_log: bool = False,
     aperture_radius_pix: float = 3.0,
     photometry_estimator: str = "adaptive_ellipse",
+    astrometric_centering_algorithm: str = GAIA_WCS_COM_ALGORITHM,
     local_com_max_shift_pix: float = float(GAIA_WCS_COM_POLICY["local_com_max_shift_pix"]),
     frame_shift_min_matches: int = int(GAIA_WCS_COM_POLICY["frame_shift_min_matches"]),
     frame_shift_max_robust_scatter_pix: float = float(
@@ -525,7 +531,14 @@ def process_archive_path(
 ) -> ProcessArchiveResult:
     from grandgousier.lightcurves.target import validate_target_coordinates
 
+    validate_astrometric_centering_algorithm(astrometric_centering_algorithm)
     validate_target_coordinates(target_ra_deg, target_dec_deg)
+    automatic_gaia_catalog = catalog_name is None
+    source_detection_requested = (
+        enable_detection_branch
+        or enable_psf_field_diagnostics
+        or photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}
+    )
     if required_field_id is not None:
         required_field_id = int(required_field_id)
         if required_field_id < 1:
@@ -942,14 +955,10 @@ def process_archive_path(
             )
 
     if catalog_name is None:
-        effective_auto_catalog_mag_limit = _effective_auto_catalog_mag_limit(
-            explicit=auto_catalog_mag_limit, working=working_catalog_mag_limit
-        )
         effective_auto_catalog_max_radius_deg = _effective_auto_catalog_max_radius_deg(
             groups, explicit=auto_catalog_max_radius_deg
         )
     else:
-        effective_auto_catalog_mag_limit = None
         effective_auto_catalog_max_radius_deg = None
     active_field_id: int | None = None
     working_catalog = None
@@ -1013,7 +1022,7 @@ def process_archive_path(
                             frame_ids=catalog_frame_ids,
                             enabled=True,
                             margin_arcmin=auto_catalog_margin_arcmin,
-                            mag_limit=effective_auto_catalog_mag_limit,
+                            mag_limit=auto_catalog_mag_limit,
                             maxrec=auto_catalog_max_rows_per_frame,
                             max_radius_deg=effective_auto_catalog_max_radius_deg,
                             timeout_sec=auto_catalog_timeout_sec,
@@ -1024,7 +1033,7 @@ def process_archive_path(
                             field_id=field_id,
                             frame_ids=catalog_frame_ids,
                             margin_arcmin=auto_catalog_margin_arcmin,
-                            mag_limit=effective_auto_catalog_mag_limit,
+                            mag_limit=auto_catalog_mag_limit,
                             maxrec=auto_catalog_max_rows_per_frame,
                             max_radius_deg=effective_auto_catalog_max_radius_deg,
                             target_source_id=target_source_id,
@@ -1087,6 +1096,8 @@ def process_archive_path(
                         )
                     field_promoted_source_ids.clear()
                     field_series_selections.clear()
+                    catalog_row["working_catalog_mag_limit"] = working_catalog_mag_limit
+                    catalog_row["max_working_sources_per_frame"] = max_working_sources_per_frame
                     result.catalog_results.append(catalog_row)
                     if catalog_row.get("status") not in {"DONE", "DONE_WITH_WARNINGS"}:
                         result.warnings.append(
@@ -1193,6 +1204,7 @@ def process_archive_path(
                 out_dir=series_out_dir,
                 aperture_radius_pix=aperture_radius_pix,
                 photometry_estimator=photometry_estimator,
+                astrometric_centering_algorithm=astrometric_centering_algorithm,
                 local_com_max_shift_pix=local_com_max_shift_pix,
                 frame_shift_min_matches=frame_shift_min_matches,
                 frame_shift_max_robust_scatter_pix=frame_shift_max_robust_scatter_pix,
@@ -1244,7 +1256,8 @@ def process_archive_path(
                 aperture_correction_min_good_frame_fraction=aperture_correction_min_good_frame_fraction,
                 skip_aperture_correction=skip_aperture_correction,
                 bulk_insert_batch_size=bulk_insert_batch_size,
-                skip_detection=not (enable_detection_branch or enable_psf_field_diagnostics or photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}),
+                skip_detection=not (automatic_gaia_catalog or source_detection_requested),
+                skip_catalog_frame_match=False,
                 enable_psf_field_diagnostics=enable_psf_field_diagnostics,
                 psf_diagnostics_max_sources_per_frame=psf_diagnostics_max_sources_per_frame,
                 psf_diagnostics_min_snr=psf_diagnostics_min_snr,
@@ -1253,7 +1266,10 @@ def process_archive_path(
                 psf_diagnostics_clip_sigma=psf_diagnostics_clip_sigma,
                 psf_diagnostics_n_iterations=psf_diagnostics_n_iterations,
                 psf_diagnostics_render_plots=psf_diagnostics_render_plots,
-                skip_detection_catalog_match=not enable_detection_branch,
+                skip_detection_catalog_match=not (automatic_gaia_catalog or enable_detection_branch),
+                automatic_gaia_catalog=automatic_gaia_catalog,
+                detection_branch_requested=enable_detection_branch,
+                source_detection_requested=source_detection_requested,
                 require_detection_support=require_detection_support,
                 target_source_id=target_source_id,
                 target_object_id=target_object_id,
@@ -1373,6 +1389,10 @@ def process_archive_path(
                     "command": "process-archive-path",
                     "root": str(root),
                     "catalog_name": effective_catalog_name,
+                    "catalog_name_requested": catalog_name,
+                    "auto_catalog_mag_limit": (
+                        auto_catalog_mag_limit if automatic_gaia_catalog else None
+                    ),
                     "working_catalog_mag_limit": working_catalog_mag_limit,
                     "max_working_sources_per_frame": max_working_sources_per_frame,
                     "catalog_edge_margin_pix": catalog_edge_margin_pix,
@@ -1418,6 +1438,7 @@ def process_archive_path(
                     "candidate_ensemble_growth_policy": candidate_ensemble_growth_policy,
                     "ensemble_min_ref_stars_per_frame": int(ensemble_min_ref_stars_per_frame),
                     "astrometric_centering": {
+                        "algorithm": astrometric_centering_algorithm,
                         "local_com_max_shift_pix": local_com_max_shift_pix,
                         "frame_shift_min_matches": frame_shift_min_matches,
                         "frame_shift_max_robust_scatter_pix": frame_shift_max_robust_scatter_pix,
@@ -1454,6 +1475,8 @@ def process_archive_path(
                 },
                 environment_json={"generated_by": "process-archive-path"},
             )
+            detection_policy = _detection_quality_policy(config)
+            config.command_json.update(detection_policy)
             try:
                 if catalog_name is None:
                     reference_callback = None
@@ -1527,6 +1550,8 @@ def process_archive_path(
                 if working_catalog_provenance is not None:
                     field_series_selections.append(selection_record)
                 pipe_row = _pipeline_row(series, prefix, pipeline_result)
+                quality_policy = {**detection_policy, **pipeline_result.quality_policy}
+                pipe_row["quality_policy"] = quality_policy
                 result.processed_series_ids.append(int(series["series_id"]))
                 if pipeline_result.status == "DONE_WITH_WARNINGS":
                     warning_summary = pipeline_result.quality_policy.get(
@@ -1583,9 +1608,6 @@ def process_archive_path(
                     summary_path = None
                     if series_out_dir:
                         summary_path = str(Path(series_out_dir) / f"{prefix}_light_curve_summary.json")
-                    require_detection_support_effective = bool(
-                        pipeline_result.quality_policy.get("require_detection_support_effective", enable_detection_branch)
-                    )
                     science_calibration = (
                         pipeline_result.calibration_names.get("science")
                         or pipeline_result.calibration_names["ensemble"]
@@ -1596,7 +1618,9 @@ def process_archive_path(
                         catalog_name=effective_catalog_name,
                         series_id=int(series["series_id"]),
                         reject_flags=light_curve_reject_flags(
-                            require_detection_support=require_detection_support_effective,
+                            require_detection_support=quality_policy[
+                                "require_detection_support_effective"
+                            ],
                             extra_flags=("PHOTOMETRIC_FRAME_BAD" if enable_photometric_frame_qc else None),
                         ),
                     )
@@ -1633,13 +1657,12 @@ def process_archive_path(
                         "rejected_points": summary.rejected_points,
                         "n_objects": summary.n_objects,
                         "science_status": science_status,
-                        "quality_policy": dict(pipeline_result.quality_policy),
+                        "quality_policy": quality_policy,
                     }
                     result.light_curve_summaries.append(summary_row)
                     pipe_row.update(
                         {
                             "science_status": science_status,
-                            "quality_policy": dict(pipeline_result.quality_policy),
                             "total_points": summary.total_points,
                             "accepted_points": summary.accepted_points,
                             "rejected_points": summary.rejected_points,
@@ -4139,10 +4162,6 @@ def _merge_current_series_ids(created_series_ids: list[int], existing_series_ids
 
 
 
-def _effective_auto_catalog_mag_limit(*, explicit: float | None, working: float | None) -> float | None:
-    return explicit if explicit is not None else working
-
-
 def _effective_auto_catalog_max_radius_deg(
     groups: list[ArchiveGroupPlan], *, explicit: float | None
 ) -> float:
@@ -4215,6 +4234,19 @@ def _working_catalog_footprint_sha256(gaia_query: Any, cones: Iterable[Any]) -> 
     return _working_catalog_hash_json(exact_float_payload)
 
 
+def _complete_working_catalog_fetch_counts(diagnostics: dict[str, Any], unique: Any) -> bool:
+    logical = diagnostics.get("logical_queries")
+    physical = diagnostics.get("physical_parts")
+    attempts = diagnostics.get("provider_attempts")
+    received = diagnostics.get("rows_received")
+    return (
+        all(type(value) is int for value in (logical, physical, attempts, received, unique))
+        and logical == 1
+        and logical <= physical <= attempts
+        and 0 <= unique <= received
+    )
+
+
 def _auto_working_catalog_fetch_provenance(
     *,
     gaia_query: Any,
@@ -4261,7 +4293,12 @@ def _auto_working_catalog_fetch_provenance(
             raise ValueError("Gaia fetch unique rows exceed rows received")
         duplicate_rows = rows_received - unique_rows
     partial_rows_discarded = bool(diagnostics.get("partial_rows_discarded", False))
-    complete = bool(fetch_complete and not partial_rows_discarded)
+    complete = (
+        fetch_complete
+        and diagnostics.get("coverage_complete") is True
+        and diagnostics.get("partial_rows_discarded") is False
+        and _complete_working_catalog_fetch_counts(diagnostics, unique_rows)
+    )
     raw_cones = int(diagnostics.get("raw_cones", len(cones)))
     unique_footprints = diagnostics.get("unique_footprints")
     if unique_footprints is None:
@@ -4274,7 +4311,7 @@ def _auto_working_catalog_fetch_provenance(
         "field_id": int(field_id),
         "field_frame_count": len(set(int(value) for value in frame_ids)),
         "query_mode": "field_union",
-        "new_source_search_performed": True,
+        "new_source_search_performed": bool(diagnostics.get("provider_attempts")),
         "coverage_complete": complete,
         "frame_scope_sha256": _working_catalog_frame_scope_sha256(frame_ids),
         "footprint_sha256": _working_catalog_footprint_sha256(gaia_query, cones),
@@ -4289,7 +4326,9 @@ def _auto_working_catalog_fetch_provenance(
         "magnitude_limit": float(mag_limit) if mag_limit is not None else None,
         "max_radius_deg": float(max_radius_deg),
         "maxrec": int(maxrec),
-        "fetch_status": str(fetch_status),
+        "fetch_status": (
+            "FAILED" if fetch_status == "SUCCEEDED_COMPLETE" and not complete else fetch_status
+        ),
         "fetch_complete": complete,
         "elapsed_seconds": (
             float(elapsed_seconds) if elapsed_seconds is not None else None
@@ -4600,6 +4639,8 @@ def _prepare_auto_working_catalog(
         "mag_limit": mag_limit,
         "maxrec": maxrec,
         "timeout_sec": timeout_sec,
+        "new_source_search_performed": False,
+        "coverage_complete": False,
         "status": "RUNNING",
     }
     if not enabled:
@@ -4666,6 +4707,7 @@ def _prepare_auto_working_catalog(
                     mag_limit=mag_limit,
                     maxrec=maxrec,
                     gaia_timeout_sec=timeout,
+                    require_complete_coverage=True,
                 )
             )
         finally:
@@ -4693,7 +4735,7 @@ def _prepare_auto_working_catalog(
                 diagnostics.get("partial_rows_discarded", False)
             ),
         }
-        row["working_catalog_provenance"] = _auto_working_catalog_fetch_provenance(
+        provenance = _auto_working_catalog_fetch_provenance(
             gaia_query=gaia_query,
             field_id=field_id,
             frame_ids=selected_frame_ids,
@@ -4708,9 +4750,21 @@ def _prepare_auto_working_catalog(
             unique_rows=unique_rows,
             elapsed_seconds=fetch_elapsed_seconds,
         )
+        if not provenance["fetch_complete"]:
+            raise gaia_query.GaiaWorkingCatalogFetchError(
+                {
+                    **diagnostics,
+                    "partial_rows_discarded": True,
+                    "failure_type": "IncompleteFetchEvidence",
+                }
+            )
+        catalog._bind_online_field_coverage(selected_frame_ids, provenance)
         row.update(
             {
                 "status": "DONE_WITH_WARNINGS" if provider_failures else "DONE",
+                "working_catalog_provenance": provenance,
+                "new_source_search_performed": True,
+                "coverage_complete": True,
                 "raw_cones": fetch_diagnostics["raw_cones"],
                 "unique_footprints": fetch_diagnostics["unique_footprints"],
                 "logical_queries": fetch_diagnostics["logical_queries"],
@@ -4735,6 +4789,7 @@ def _prepare_auto_working_catalog(
         row.update(
             {
                 "status": "FAILED",
+                "new_source_search_performed": bool(diagnostics.get("provider_attempts")),
                 "failure_type": str(diagnostics.get("failure_type") or type(exc).__name__),
                 "logical_queries": int(diagnostics.get("logical_queries") or 0),
                 "physical_parts": int(diagnostics.get("physical_parts") or 0),
@@ -4803,6 +4858,10 @@ def _reuse_auto_working_catalog(
         "field_id": int(field_id),
         "frame_ids_count": len(set(int(value) for value in frame_ids)),
         "query_mode": "field_union",
+        "mag_limit": mag_limit,
+        "logical_queries": 0,
+        "physical_parts": 0,
+        "provider_attempts": 0,
         "new_source_search_performed": False,
         "coverage_complete": False,
         "reuse_compatible": False,
@@ -4833,6 +4892,8 @@ def _reuse_auto_working_catalog(
         return None, row
 
     offline_provenance = dict(provenance)
+    # Top-level counters are zero for this invocation. The persisted acquisition
+    # fields in provenance describe the earlier search that supplied the evidence.
     offline_provenance.update(
         {
             "reuse_mode": "completed_pipeline_catalog_match",
@@ -5018,7 +5079,7 @@ def _load_offline_working_catalog_reuse(
         candidate
         for candidate in footprint_rows
         if all(
-            _offline_json_value_matches(candidate[2].get(key), value)
+            key in candidate[2] and _offline_json_value_matches(candidate[2][key], value)
             for key, value in expected_provenance.items()
         )
     ]
@@ -5031,8 +5092,10 @@ def _load_offline_working_catalog_reuse(
         if candidate[2].get("fetch_status") == "SUCCEEDED_COMPLETE"
         and candidate[2].get("fetch_complete") is True
         and candidate[2].get("partial_rows_discarded") is False
-        and _offline_nonnegative_int(candidate[2].get("unique_sources"))
+        and _complete_working_catalog_fetch_counts(candidate[2], candidate[2].get("unique_sources"))
+        and candidate[2]["unique_sources"]
         == _offline_nonnegative_int(candidate[2].get("working_catalog_sources"))
+        and _offline_query_evidence_has_consistent_coverage(candidate[2])
     ]
     if not complete_query_rows:
         raise _OfflineWorkingCatalogReuseRejected("FETCH_PROVENANCE_INCOMPLETE")
@@ -5084,6 +5147,10 @@ def _load_offline_working_catalog_reuse(
             return False
         if recipe.get("catalog_name") != "gaia_dr3":
             return False
+        if recipe.get("recipe_version") != CURRENT_PIPELINE_RECIPE_VERSION:
+            return False
+        if recipe.get("astrometric_centering_algorithm") != GAIA_WCS_COM_ALGORITHM:
+            return False
         if recipe.get("dry_run") is not False:
             return False
         if recipe.get("skip_detection") is not False:
@@ -5100,7 +5167,7 @@ def _load_offline_working_catalog_reuse(
         ) != provenance:
             return False
         if not all(
-            _offline_json_value_matches(recipe.get(key), value)
+            key in recipe and _offline_json_value_matches(recipe[key], value)
             for key, value in expected_projection_recipe.items()
         ):
             return False
@@ -5339,46 +5406,29 @@ def _load_offline_working_catalog_reuse(
     if set(frame_evidence) != set(selected_frame_ids):
         raise _OfflineWorkingCatalogReuseRejected("INCOMPLETE_SUCCESSFUL_FRAME_COVERAGE")
 
-    reuse_only_provenance_keys = {
+    # Compare acquisition evidence, not the promotion/accounting outcomes of
+    # later runs that used the same acquisition.
+    run_only_provenance_keys = {
         "reuse_mode",
         "new_source_search_performed",
         "coverage_complete",
         "per_frame_match_coverage_complete",
         "reused_catalog_source_count",
         "explicit_target_included",
+        "series_selection",
+        "series_selection_count",
+        "field_promotion_accounting_complete",
+        "field_promotion_accounting_scope",
+        "field_acquisition_unique_identity_count",
+        "field_discarded_transient_identity_count",
+        "field_promoted_unique_identity_count",
+        "field_reused_catalog_unique_identity_count",
     }
-    expected_reuse_provenance = {
-        "reuse_mode": "completed_pipeline_catalog_match",
-        "new_source_search_performed": False,
-        "coverage_complete": False,
-        "per_frame_match_coverage_complete": True,
-    }
-    for candidate in valid_candidate_records:
-        candidate_provenance = candidate["provenance"]
-        if any(
-            key in candidate_provenance
-            and not _offline_json_value_matches(candidate_provenance[key], value)
-            for key, value in expected_reuse_provenance.items()
-        ):
-            raise _OfflineWorkingCatalogReuseRejected("AMBIGUOUS_QUERY_PROVENANCE")
-        if (
-            "reused_catalog_source_count" in candidate_provenance
-            and _offline_nonnegative_int(
-                candidate_provenance["reused_catalog_source_count"]
-            )
-            is None
-        ):
-            raise _OfflineWorkingCatalogReuseRejected("AMBIGUOUS_QUERY_PROVENANCE")
-        if (
-            "explicit_target_included" in candidate_provenance
-            and not isinstance(candidate_provenance["explicit_target_included"], bool)
-        ):
-            raise _OfflineWorkingCatalogReuseRejected("AMBIGUOUS_QUERY_PROVENANCE")
     provenance_values = [
         {
             key: value
             for key, value in candidate["provenance"].items()
-            if key not in reuse_only_provenance_keys
+            if key not in run_only_provenance_keys
         }
         for candidate in valid_candidate_records
     ]
@@ -5638,7 +5688,7 @@ def _load_offline_working_catalog_reuse(
             and _offline_json_value_matches(link.get("margin_pix"), defaults.margin_pix)
             and isinstance(details, dict)
             and all(
-                _offline_json_value_matches(details.get(key), value)
+                key in details and _offline_json_value_matches(details[key], value)
                 for key, value in expected_link_details.items()
             )
         )
@@ -5732,6 +5782,22 @@ def _load_offline_working_catalog_reuse(
     }
 
 
+def _offline_query_evidence_has_consistent_coverage(provenance: dict[str, Any]) -> bool:
+    if "reuse_mode" not in provenance:
+        return (
+            provenance.get("new_source_search_performed") is True
+            and provenance.get("coverage_complete") is True
+        )
+    return (
+        provenance["reuse_mode"] == "completed_pipeline_catalog_match"
+        and provenance.get("new_source_search_performed") is False
+        and provenance.get("coverage_complete") is False
+        and provenance.get("per_frame_match_coverage_complete") is True
+        and _offline_nonnegative_int(provenance.get("reused_catalog_source_count")) is not None
+        and isinstance(provenance.get("explicit_target_included"), bool)
+    )
+
+
 def _offline_json_value_matches(actual: Any, expected: Any) -> bool:
     if expected is None:
         return actual is None
@@ -5778,11 +5844,9 @@ def _close_working_catalog(catalog: Any | None) -> None:
 def _working_catalog_precondition_ok(
     row: dict[str, Any], *, allow_empty_catalog: bool
 ) -> bool:
-    if allow_empty_catalog:
-        return True
     return (
         row.get("status") in {"DONE", "DONE_WITH_WARNINGS"}
-        and int(row.get("working_catalog_sources") or 0) > 0
+        and (allow_empty_catalog or int(row.get("working_catalog_sources") or 0) > 0)
     )
 
 

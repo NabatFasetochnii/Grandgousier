@@ -148,6 +148,18 @@ def field_archive_mapping(payload: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def field_archive_stage2_catalog_name(catalog_name: str | None) -> str | None:
+    """Resolve field-archive catalog settings at the automatic Stage-2 boundary.
+
+    Keep the namespace unchanged for planning and SCIENCE selection. Explicit
+    existing-catalog arguments to archive-path or Stage-1 handoff do not use
+    this translation.
+    """
+    if catalog_name is None or str(catalog_name) == "gaia_dr3":
+        return None
+    return str(catalog_name)
+
+
 def public_config_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Return a secret-safe summary suitable for doctor/status JSON."""
 

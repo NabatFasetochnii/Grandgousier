@@ -461,7 +461,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stage1_handoff.add_argument(
         "--catalog-name", default=None,
-        help="Existing catalog namespace; defaults to field_archive.catalog_name, otherwise Stage 2 keeps auto-catalog behavior",
+        help=(
+            "Use an existing catalog without querying Gaia, even if named gaia_dr3. "
+            "When omitted, inherit field_archive.catalog_name; inherited gaia_dr3 "
+            "or no setting uses the automatic Gaia working catalog."
+        ),
     )
     p_stage1_handoff.add_argument(
         "--instrument-profile", default=None, choices=("auto", "MASTER", "RoboPhot"),
@@ -1567,7 +1571,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_process_path.add_argument("--path", required=True, help="Directory with FITS files")
     p_process_path.add_argument("--series-id", dest="series_ids", type=int, action="append", help="Execute only this existing field_series among frames under --path; may be repeated; selective mode does not create new series")
     p_process_path.add_argument("--native-observation-id", dest="native_observation_ids", action="append", help="Restrict detected MASTER FITS to this exact ordered native observation ID list; repeat once per ID")
-    p_process_path.add_argument("--catalog-name", default=None, help="Catalog namespace already imported; omitted means auto_catalog_* with Gaia DR3 fetch")
+    p_process_path.add_argument(
+        "--catalog-name", default=None,
+        help=(
+            "Use an existing catalog without querying Gaia, even if named gaia_dr3. "
+            "When omitted, execution uses the automatic Gaia DR3 working catalog."
+        ),
+    )
     p_process_path.add_argument("--execute", action="store_true", help="Write to DB and run pipelines; omitted means plan-only")
     p_process_path.add_argument("--plan-only", action="store_true", help="Alias for the default non-writing planning mode")
     p_process_path.add_argument("--instrument-profile", default="auto", choices=("auto", "MASTER", "RoboPhot"), help="Profile detection mode")
@@ -1663,10 +1673,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_process_path.add_argument("--aperture-correction-min-good-frame-fraction", type=float, default=0.8, help="Minimum fraction of frames with accepted aperture models")
     p_process_path.add_argument("--skip-aperture-correction", action="store_true", help="Skip small-to-large spatial aperture correction")
     p_process_path.add_argument("--bulk-insert-batch-size", type=int, default=1000, help="Rows per batched DB INSERT/UPSERT inside the field pipeline")
-    p_process_path.add_argument("--working-catalog-mag-limit", type=float, default=19.0, help="Gaia/reference magnitude cutoff for the forced-photometry working set; use negative to disable")
-    p_process_path.add_argument("--max-working-sources-per-frame", type=int, default=2000, help="Maximum brightest catalog sources linked/measured per frame; use 0 to disable")
+    p_process_path.add_argument(
+        "--working-catalog-mag-limit", type=float, default=19.0,
+        help=(
+            "Working-set magnitude cutoff (default G <= 19.0); not a Gaia TAP filter. "
+            "Use negative to disable."
+        ),
+    )
+    p_process_path.add_argument(
+        "--max-working-sources-per-frame", type=int, default=2000,
+        help="Sources selected per frame (default 2000), not a neighbor limit. Use 0 to disable.",
+    )
     p_process_path.add_argument("--catalog-edge-margin-pix", type=float, default=20.0, help="Reject working catalog sources closer than this to frame edges")
-    p_process_path.add_argument("--enable-detection-branch", action="store_true", help="Run source detection and detection-catalog matching; disabled by default for large forced-photometry runs")
+    p_process_path.add_argument(
+        "--enable-detection-branch", action="store_true",
+        help="Request detection and matching; automatic Gaia enables both without this flag.",
+    )
     p_process_path.add_argument("--enable-psf-field-diagnostics", action="store_true", help="Measure diagnostic PSF morphology/spatial models after source detection; science photometry is unchanged")
     p_process_path.add_argument("--psf-diagnostics-max-sources-per-frame", type=int, default=500, help="Maximum isolated high-S/N detections used for PSF diagnostics per frame")
     p_process_path.add_argument("--psf-diagnostics-min-snr", type=float, default=20.0, help="Minimum detection S/N for PSF diagnostics")
@@ -1676,8 +1698,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_process_path.add_argument("--psf-diagnostics-n-iterations", type=int, default=3, help="Robust spatial-model clipping iterations")
     p_process_path.add_argument("--no-psf-diagnostic-plots", dest="psf_diagnostics_render_plots", action="store_false", help="Write CSV/JSON PSF diagnostics without PNG plots")
     p_process_path.set_defaults(psf_diagnostics_render_plots=True)
-    p_process_path.add_argument("--require-detection-support", dest="require_detection_support", action="store_true", default=None, help="Reject weak/no detection-support objects in science light curves and candidate triage")
-    p_process_path.add_argument("--no-require-detection-support", dest="require_detection_support", action="store_false", help="Treat weak/no detection support as diagnostic only, not as a science-light-curve rejection flag")
+    p_process_path.add_argument(
+        "--require-detection-support", dest="require_detection_support",
+        action="store_true", default=None,
+        help=(
+            "Reject weak/no detection support in science light curves and candidate triage; "
+            "automatic Gaia defaults to diagnostic only."
+        ),
+    )
+    p_process_path.add_argument(
+        "--no-require-detection-support", dest="require_detection_support", action="store_false",
+        help="Keep weak/no detection support diagnostic only, without a science rejection veto.",
+    )
     p_process_path.add_argument("--target-source-id", default=None, help="Explicit source_id in the selected catalog namespace (no release equivalence implied)")
     p_process_path.add_argument("--target-object-id", type=int, default=None, help="Explicit internal objects.object_id for the field target")
     p_process_path.add_argument("--target-ra-deg", type=float, default=None, help="Explicit target sky RA in degrees [0, 360); requires --target-dec-deg")
@@ -1743,15 +1775,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_process_path.add_argument("--field-report-low-amplitude-min-robust-peak-to-peak", type=float, default=0.08, help="Low-amplitude intrinsic P90-P10 threshold; use negative to disable")
     p_process_path.add_argument("--no-light-curve-summary", dest="make_light_curve_summary", action="store_false", help="Skip per-series science light-curve summary JSON")
     p_process_path.set_defaults(make_light_curve_summary=True)
-    p_process_path.add_argument("--no-auto-catalog-query", dest="auto_catalog_query", action="store_false", help="When --catalog-name is omitted, generate an auto catalog name but do not query Gaia DR3")
+    p_process_path.add_argument(
+        "--no-auto-catalog-query", dest="auto_catalog_query", action="store_false",
+        help=(
+            "When --catalog-name is omitted, require compatible persisted Gaia match evidence "
+            "instead of making a new Gaia DR3 search."
+        ),
+    )
     p_process_path.set_defaults(auto_catalog_query=True)
     p_process_path.add_argument("--auto-catalog-margin-arcmin", type=float, default=2.0, help="Gaia cone margin for auto catalog generation")
-    p_process_path.add_argument("--auto-catalog-mag-limit", type=float, default=None, help="Gaia G limit for auto catalog generation; default inherits --working-catalog-mag-limit")
-    p_process_path.add_argument("--auto-catalog-max-rows-per-frame", type=int, default=50000, help="Maximum Gaia rows in the auto catalog query")
-    p_process_path.add_argument("--auto-catalog-query-mode", choices=("frame_union", "per_frame"), default="frame_union", help="Gaia query strategy for auto catalogs; frame_union queries one cone for the whole input field")
+    p_process_path.add_argument(
+        "--auto-catalog-mag-limit", type=float, default=None,
+        help="Optional Gaia TAP G limit; default has no G filter, independent of working selection.",
+    )
+    p_process_path.add_argument(
+        "--auto-catalog-max-rows-per-frame", type=int, default=50000,
+        help="Gaia TAP MAXREC per query part (default 50000); not a working-set limit.",
+    )
+    p_process_path.add_argument(
+        "--auto-catalog-query-mode", choices=("frame_union", "per_frame"), default="frame_union",
+        help="Legacy option; transient Gaia always acquires the selected field's WCS footprint union.",
+    )
     p_process_path.add_argument("--auto-catalog-max-radius-deg", type=float, default=None, help="Gaia cone safety radius; default 1.6 deg for MASTER and 1.0 deg otherwise; oversized frame_union falls back to spatial clusters")
     p_process_path.add_argument("--auto-catalog-timeout-sec", type=float, default=120.0, help="Best-effort astroquery timeout for auto Gaia query")
-    p_process_path.add_argument("--allow-empty-catalog", action="store_true", help="Debug only: continue pipeline even if auto catalog query fails or inserts zero sources")
+    p_process_path.add_argument(
+        "--allow-empty-catalog", action="store_true",
+        help="Debug only: continue without a usable catalog.",
+    )
     p_process_path.add_argument("--manifest-out", default=None, help="Optional JSON manifest path")
     p_process_path.add_argument("--format", choices=("table", "json"), default="table", help="Console output format")
     p_process_path.set_defaults(func=cmd_process_archive_path)
@@ -1779,7 +1829,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_field_archive.add_argument("--processed-root", default=None, help="Root containing processed FITS batches; required unless supplied by job config/environment")
     p_field_archive.add_argument("--field-id", type=int, default=None, help="Target fields.field_id; required unless supplied by job config/environment")
-    p_field_archive.add_argument("--catalog-name", default=None, help="Explicit shared catalog namespace; required unless supplied by job config/environment")
+    p_field_archive.add_argument(
+        "--catalog-name", default=None,
+        help=(
+            "Shared catalog namespace; gaia_dr3 selects automatic Gaia, other names use "
+            "existing catalogs. Required unless supplied by job config/environment."
+        ),
+    )
     p_field_archive.add_argument("--instrument-profile", default=None, help="Instrument profile mode; default MASTER after source merging")
     p_field_archive.add_argument("--execute", dest="execute", action="store_true", default=None, help="Execute Stage 2 and Stage 3")
     p_field_archive.add_argument("--plan-only", dest="execute", action="store_false", help="Force read-only orchestration plan even if config/environment requests execution")
@@ -3219,7 +3275,11 @@ def cmd_stage1_handoff(args: argparse.Namespace) -> int:
         handoff_stage1_execution,
         write_stage1_handoff_json,
     )
-    from grandgousier.config import field_archive_mapping, read_config_file
+    from grandgousier.config import (
+        field_archive_mapping,
+        field_archive_stage2_catalog_name,
+        read_config_file,
+    )
     from grandgousier.exit_codes import OK, PRECONDITION, PROCESSING, USAGE
 
     if args.persist_only and args.stage2_manifest_out:
@@ -3231,7 +3291,9 @@ def cmd_stage1_handoff(args: argparse.Namespace) -> int:
     try:
         if config_file:
             field_config = field_archive_mapping(read_config_file(config_file))
-        catalog_name = args.catalog_name or field_config.get("catalog_name")
+        catalog_name = args.catalog_name
+        if catalog_name is None:
+            catalog_name = field_archive_stage2_catalog_name(field_config.get("catalog_name"))
         instrument_profile = args.instrument_profile or field_config.get("instrument_profile") or "auto"
         out_root = args.out_root or field_config.get("out_root") or "exports"
         Session = make_session_factory(args.database_url)

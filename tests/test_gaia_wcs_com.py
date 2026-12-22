@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from grandgousier.archive.auto_process import _prepare_auto_working_catalog
 from grandgousier.astrometry.gaia_wcs_com import (
     GAIA_WCS_COM_ALGORITHM,
     GAIA_WCS_COM_POLICY,
@@ -12,7 +13,7 @@ from grandgousier.astrometry.gaia_wcs_com import (
     build_gaia_wcs_com_refinements,
     compose_final_center,
 )
-from grandgousier.catalogs.gaia_query import GaiaWorkingCatalog
+from grandgousier.catalogs import gaia_query
 from grandgousier.photometry import forced_aperture
 from grandgousier.pipeline.runner import _working_catalog_neighbor_completeness_proven
 from grandgousier.quality.detection_catalog_qc import (
@@ -592,65 +593,76 @@ def test_final_center_composes_psf_residual_and_full_link_offset():
     assert provenance["full_offset_dx_pix"] == pytest.approx(full_dx)
 
 
-def test_working_catalog_neighbors_are_in_memory_and_completeness_is_provenance_gated():
-    catalog = GaiaWorkingCatalog(
-        [
-            {"source_id": "101", "ra": 10.0, "dec": 0.0, "phot_g_mean_mag": 14.0},
-            {"source_id": "202", "ra": 10.001, "dec": 0.0, "phot_g_mean_mag": 15.0},
-            {"source_id": "303", "ra": 11.0, "dec": 0.0, "phot_g_mean_mag": 16.0},
-        ]
-    )
-    neighbors = catalog.nearest_neighbor_separations(["101", "303", "999"])
-    assert neighbors["101"] == pytest.approx(3.6, abs=0.01)
-    assert neighbors["303"] > 1000.0
-    assert neighbors["999"] is None
+def test_working_catalog_neighbors_are_in_memory_and_completeness_is_provenance_gated(monkeypatch):
+    rows = [
+        gaia_query._TapCsvRow(source_id="101", ra=10.0, dec=0.0, phot_g_mean_mag=14.0),
+        gaia_query._TapCsvRow(source_id="202", ra=10.001, dec=0.0, phot_g_mean_mag=15.0),
+        gaia_query._TapCsvRow(source_id="303", ra=11.0, dec=0.0, phot_g_mean_mag=16.0),
+    ]
 
-    provenance = {
-        "catalog_name": "gaia_dr3",
-        "query_mode": "field_union",
-        "fetch_status": "SUCCEEDED_COMPLETE",
-        "fetch_complete": True,
-        "coverage_complete": True,
-        "new_source_search_performed": True,
-        "partial_rows_discarded": False,
-        "magnitude_limit": None,
-        "field_id": 7,
-        "field_frame_count": 24,
-        "margin_arcmin": 1.0,
-        "unique_sources": len(catalog),
-    }
-    assert _working_catalog_neighbor_completeness_proven(
-        catalog, provenance, field_id=7, selected_frame_count=12
+    class _Tap:
+        async def launch_job_async(self, _query, *, maxrec, dump_to_file, output_format):
+            return gaia_query._StaticTapJob(
+                gaia_query._TapResponse(rows, output_format, True, "OK")
+            )
+
+    monkeypatch.setattr(
+        gaia_query, "_build_gaia_working_catalog_providers",
+        lambda _timeout: [gaia_query._GaiaTapProvider("synthetic", _Tap())],
     )
-    insufficient_static_margin = dict(provenance, margin_arcmin=0.15)
-    assert not _working_catalog_neighbor_completeness_proven(
-        catalog, insufficient_static_margin, field_id=7, selected_frame_count=12
+    monkeypatch.setattr(
+        gaia_query, "_select_frames",
+        lambda _session, *, frame_ids, **_kw: [
+            SimpleNamespace(frame_id=frame_id, raw_path=f"{frame_id}.fits")
+            for frame_id in frame_ids
+        ],
     )
-    configured_static_margin = dict(provenance, margin_arcmin=0.19)
-    assert not _working_catalog_neighbor_completeness_proven(
-        catalog,
-        configured_static_margin,
-        field_id=7,
-        selected_frame_count=12,
-        crowded_arcsec=12.0,
-        blended_arcsec=6.0,
+    monkeypatch.setattr(
+        gaia_query, "_frame_cone",
+        lambda _path, *, margin_arcmin: (10.5, 0.0, 0.55 + margin_arcmin / 60),
     )
-    offline = dict(provenance, new_source_search_performed=False, coverage_complete=False)
-    assert not _working_catalog_neighbor_completeness_proven(
-        catalog, offline, field_id=7, selected_frame_count=12
-    )
-    magnitude_limited = dict(provenance, magnitude_limit=19.0)
-    assert not _working_catalog_neighbor_completeness_proven(
-        catalog, magnitude_limited, field_id=7, selected_frame_count=12
-    )
-    assert not _working_catalog_neighbor_completeness_proven(
-        catalog, provenance, field_id=7, selected_frame_count=0
-    )
-    fractional_scope = dict(provenance, field_frame_count=12.5)
-    assert not _working_catalog_neighbor_completeness_proven(
-        catalog, fractional_scope, field_id=7, selected_frame_count=12
-    )
-    catalog.close()
+
+    def prepare(margin, mag_limit=None):
+        catalog, result = _prepare_auto_working_catalog(
+            object(), field_id=7, frame_ids=[11, 12], enabled=True, margin_arcmin=margin,
+            mag_limit=mag_limit, maxrec=100, max_radius_deg=1.0, timeout_sec=1.0,
+        )
+        assert result["status"] == "DONE" and catalog is not None, result
+        return catalog, result["working_catalog_provenance"]
+
+    def proven(catalog, provenance, *, frames=(12,), field_id=7, **kwargs):
+        return _working_catalog_neighbor_completeness_proven(
+            catalog, provenance, field_id=field_id, selected_frame_ids=frames, **kwargs,
+        )
+
+    catalog, provenance = prepare(0.19)
+    with catalog:
+        neighbors = catalog.nearest_neighbor_separations(["101", "303", "999"])
+        assert neighbors["101"] == pytest.approx(3.6, abs=0.01)
+        assert neighbors["303"] > 1000.0
+        assert neighbors["999"] is None
+        assert provenance["magnitude_limit"] is None
+        assert proven(catalog, provenance)
+        assert not proven(catalog, provenance, frames=())
+        assert not proven(catalog, provenance, frames=(13,))
+        assert not proven(catalog, provenance, field_id=8)
+        assert not proven(catalog, provenance, crowded_arcsec=12.0, blended_arcsec=6.0)
+        assert not proven(catalog, dict(provenance, field_frame_count=12.5))
+        assert not proven(catalog, dict(provenance, new_source_search_performed=False))
+        missing_mag = dict(provenance)
+        missing_mag.pop("magnitude_limit")
+        assert not proven(catalog, missing_mag)
+        with gaia_query.GaiaWorkingCatalog(rows) as unbound:
+            assert not proven(unbound, provenance)
+
+    catalog, provenance = prepare(0.15)
+    with catalog:
+        assert not proven(catalog, provenance)
+
+    catalog, provenance = prepare(0.19, mag_limit=19.0)
+    with catalog:
+        assert provenance["magnitude_limit"] == 19.0
+        assert not proven(catalog, provenance)
 
 
 def test_static_margin_shortfall_preserves_exact_frame_shift():

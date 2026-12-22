@@ -8,8 +8,8 @@ logging:
   level: INFO
 
 paths:
-  processed_root: C:\master\gpx\smoke\processed
-  out_root: reports\field_archive
+  processed_root: ./processed
+  out_root: reports/field_archive
 
 # DATE-OBS remains stored/interpreted as UTC. Unknown sites require an explicit
 # site mapping or default; do not use a fixed UTC offset in place of an IANA zone.
@@ -20,8 +20,9 @@ observing_days:
   default_timezone: null
 
 field_archive:
-  field_id: 33
-  catalog_name: auto_catalog_master_20180907_GPX_TF17_2_mixed
+  # Supply --field-id to process-field-archive, or set the field_id from your DB.
+  # Inherited gaia_dr3 selects automatic Gaia in stage1-handoff too.
+  catalog_name: gaia_dr3
   instrument_profile: MASTER
   stage2_recipe: stage3_scale_v1
   resume: true
@@ -30,11 +31,9 @@ field_archive:
   stage3_policies:
     - filter: V
       min_common: 15
-      reference_series_id: 88
     - filter: R
       min_common: 20
-      reference_series_id: 89
-  control_object_ids: [30112, 29786]
+  # Stage 3 recommends its reference series unless a scoped reference_series_id is supplied.
 
 # Stage-1 archive-source contract (0.6.1 execution-capable foundation).
 # Source infrastructure remains adapter-specific; derived products are stored separately.

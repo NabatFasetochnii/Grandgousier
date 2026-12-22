@@ -712,6 +712,9 @@ def handoff_stage1_execution(
     conflicting identities block the entire handoff before DB writes. ``persist_only``
     uses the shared archive indexer and Stage-1 evidence validator without invoking
     Stage 2.
+
+    In execute mode, ``catalog_name=None`` requests the automatic Gaia working catalog.
+    An explicitly named catalog, including ``gaia_dr3``, is used as an existing namespace.
     """
 
     if persist_only and execute:
