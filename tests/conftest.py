@@ -7,5 +7,5 @@ def pytest_addoption(parser) -> None:
         action="store",
         default=None,
         metavar="PATH",
-        help="Use an explicit config file for PostgreSQL integration tests",
+        help="Explicit PostgreSQL integration config with a required postgresql_test_identity",
     )

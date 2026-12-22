@@ -4,7 +4,9 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import sys
+import traceback
 import types
 from contextlib import contextmanager
 from collections.abc import Iterator
@@ -131,13 +133,20 @@ def db_session() -> Session:
         yield session
 
 
-_POSTGRES_IT_DATABASE_NAME = "grandgousier_it_series_776_20261025_a7c9e2"
-_POSTGRES_IT_DATABASE_OID = 23088045
-_POSTGRES_IT_ROLE = "grandgousier"
-_POSTGRES_IT_HOST = "127.0.0.1"
-_POSTGRES_IT_PORT = 5432
 _POSTGRES_IT_PREFIX = "grandgousier_it_"
-_POSTGRES_IT_SERVER_VERSION_NUM = 180004
+_POSTGRES_IT_IDENTITY_KEY = "postgresql_test_identity"
+
+
+@dataclass(frozen=True, slots=True)
+class _PostgresIntegrationIdentity:
+    database_name: str
+    database_oid: int
+    server_version_num: int
+    role_name: str
+    server_address: ipaddress.IPv4Address | ipaddress.IPv6Address
+    server_port: int
+
+
 _PINNED_DURABLE_CASE_ID = "validation_e_d2_master_20261027_01"
 _PINNED_DURABLE_ROOT = Path(
     r"C:\Users\nikita\AppData\Local\Temp\opencode\grandgousier_validation_e_case_validation_e_d2_master_20261027_01"
@@ -233,30 +242,34 @@ def _unit_identity(row: Any) -> tuple[str, ...]:
     return tuple(str(row[name]) for name in _UNIT_IDENTITY_FIELDS)
 
 
-def _postgres_integration_raw_url(pytestconfig) -> str | None:
-    config_path = pytestconfig.getoption("--grandgousier-test-config")
-    if config_path is None:
-        return os.environ.get("GRANDGOUSIER_TEST_DATABASE_URL")
+def _parse_postgres_integration_identity(profile: Any) -> _PostgresIntegrationIdentity:
+    if not isinstance(profile, dict) or set(profile) != {
+        "database_name", "database_oid", "server_version_num", "role_name",
+        "server_address", "server_port",
+    }:
+        raise ValueError
 
-    try:
-        payload = app_config.read_config_file(config_path)
-        explicit_url = app_config.application_settings_mapping(payload).get("database_url")
-        if not isinstance(explicit_url, str) or not explicit_url:
+    database_name, role_name = profile["database_name"], profile["role_name"]
+    if any(
+        not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}", name)
+        for name in (database_name, role_name)
+    ):
+        raise ValueError
+    if not database_name.startswith(_POSTGRES_IT_PREFIX) or database_name == _POSTGRES_IT_PREFIX:
+        raise ValueError
+    for name, upper in (
+        ("database_oid", 2**32 - 1), ("server_version_num", 2**31 - 1), ("server_port", 65535),
+    ):
+        value = profile[name]
+        if type(value) is not int or not 1 <= value <= upper:
             raise ValueError
-        settings = app_settings.get_settings(config_file=config_path)
-        if settings.database_url != explicit_url:
-            raise ValueError
-    except Exception:
-        raise AssertionError(
-            "Explicit PostgreSQL integration config is missing, invalid, or does not "
-            "contain a matching database URL; config details and credentials are redacted"
-        ) from None
-
-    print(
-        "PostgreSQL integration config loaded from --grandgousier-test-config; "
-        "URL and credentials are redacted"
-    )
-    return explicit_url
+    address = profile["server_address"]
+    if not isinstance(address, str) or "%" in address:
+        raise ValueError
+    address = ipaddress.ip_address(address)
+    if not address.is_loopback:
+        raise ValueError
+    return _PostgresIntegrationIdentity(**(profile | {"server_address": address}))
 
 
 def _require_postgres_integration_write_opt_in() -> None:
@@ -277,11 +290,15 @@ def _postgres_url_target(url) -> tuple[str, str, int | None, str | None]:
     backend = url.get_backend_name()
     default_port = 5432 if backend == "postgresql" else None
     host = (url.host or "").casefold().rstrip(".")
+    if backend == "postgresql" and url.query.keys() & {
+        "host", "hostaddr", "port", "dbname", "database", "service",
+    }:
+        raise ValueError("ambiguous application target")
     try:
         if ipaddress.ip_address(host).is_loopback:
             host = "<loopback>"
     except ValueError:
-        if host == "localhost":
+        if host == "localhost" or (backend == "postgresql" and (not host or host.startswith("/"))):
             host = "<loopback>"
     return (
         backend,
@@ -291,7 +308,7 @@ def _postgres_url_target(url) -> tuple[str, str, int | None, str | None]:
     )
 
 
-def _reject_application_database_target(raw_test_url: str) -> None:
+def _reject_application_database_target(test_url) -> None:
     environment_url = os.environ.get("GRANDGOUSIER_DATABASE_URL")
     try:
         settings_url = app_settings.get_settings().database_url
@@ -316,7 +333,7 @@ def _reject_application_database_target(raw_test_url: str) -> None:
     if not configured_urls:
         return
     try:
-        test_target = _postgres_url_target(make_url(raw_test_url))
+        test_target = _postgres_url_target(test_url)
         application_targets = {
             _postgres_url_target(make_url(configured_url)) for configured_url in configured_urls
         }
@@ -332,92 +349,130 @@ def _reject_application_database_target(raw_test_url: str) -> None:
         )
 
 
-def _guard_postgres_integration_connection(
-    connection, *, read_only: bool = False
-) -> tuple[str, str, str]:
-    try:
-        identity = connection.execute(
-            text(
-                """
-                SELECT
-                    current_database() AS database_name,
-                    (SELECT oid FROM pg_database WHERE datname = current_database()) AS database_oid,
-                    current_user AS role_name,
-                    current_setting('server_version_num')::integer AS server_version_num,
-                    inet_server_addr() AS server_address,
-                    inet_server_port() AS server_port
-                """
+def _postgres_integration_target(pytestconfig) -> tuple[Any, _PostgresIntegrationIdentity]:
+    config_path = pytestconfig.getoption("--grandgousier-test-config")
+    environment_url = os.environ.get("GRANDGOUSIER_TEST_DATABASE_URL", "")
+    if config_path is None:
+        if not environment_url.strip():
+            pytest.skip(
+                "BLOCKED_BY_TEST_DATABASE_IDENTITY: no PostgreSQL integration config or test URL; "
+                "no connection attempted"
             )
-        ).mappings().one()
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: --grandgousier-test-config is required for "
+            "the independent PostgreSQL test identity; no connection attempted"
+        )
+    try:
+        payload = app_config.read_config_file(config_path)
+        expected = _parse_postgres_integration_identity(payload.get(_POSTGRES_IT_IDENTITY_KEY))
+        database = payload.get("database", {})
+        if not isinstance(database, dict):
+            raise ValueError
+        configured_urls = [
+            mapping[key] for mapping, key in ((payload, "database_url"), (database, "url"))
+            if key in mapping
+        ]
+        if any(
+            not isinstance(url, str) or not url or url != url.strip() for url in configured_urls
+        ) or len(set(configured_urls)) > 1:
+            raise ValueError
+    except Exception:
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: explicit PostgreSQL integration config is "
+            "missing or invalid; a complete postgresql_test_identity profile is required; "
+            "config details and credentials are redacted"
+        ) from None
+    if any(
+        gaia_cleanup_identity._has_protected_marker(name)
+        for name in (expected.database_name, expected.role_name)
+    ):
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration profile names a "
+            "protected/frozen target; no connection attempted"
+        )
+    raw_url = configured_urls[0] if configured_urls else environment_url
+    if not raw_url.strip():
+        pytest.skip(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: no explicit PostgreSQL integration URL or "
+            "GRANDGOUSIER_TEST_DATABASE_URL; no connection attempted"
+        )
+    try:
+        database_url = make_url(raw_url)
+    except Exception:
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration URL is malformed "
+            "or unsupported; URL and credentials are redacted"
+        ) from None
+    try:
+        configured_address = ipaddress.ip_address(database_url.host or "")
+    except ValueError:
+        configured_address = None
+    if not (
+        database_url.get_backend_name() == "postgresql"
+        and configured_address == expected.server_address
+        and database_url.port == expected.server_port
+        and database_url.database == expected.database_name
+        and database_url.username == expected.role_name
+        and not database_url.query
+    ):
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration URL does not match "
+            "the explicitly authorized loopback test profile; URL and credentials are redacted"
+        )
+    if os.environ.get("PGHOSTADDR") or os.environ.get("PGSERVICE"):
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL transport target overrides "
+            "are not allowed; no connection attempted"
+        )
+    _reject_application_database_target(database_url)
+    return database_url, expected
+
+
+def _guard_postgres_integration_connection(
+    connection, expected: _PostgresIntegrationIdentity, *, read_only: bool = False
+) -> None:
+    try:
+        identity = gaia_cleanup_identity._database_identity(connection)
+        address = (
+            ipaddress.ip_interface(identity.server_address).ip if identity.server_address else None
+        )
         default_read_only = str(
             connection.execute(text("SHOW default_transaction_read_only")).scalar_one()
         ).casefold()
         transaction_read_only = str(
             connection.execute(text("SHOW transaction_read_only")).scalar_one()
         ).casefold()
-
-        server_address_value = identity["server_address"]
-        normalized_server_address = ipaddress.ip_interface(str(server_address_value)).ip
-        server_is_loopback = normalized_server_address.is_loopback
-        server_version_num = int(identity["server_version_num"])
-        identity_summary = (
-            f"database={identity['database_name']!r}, "
-            f"oid={identity['database_oid']!r}, "
-            f"role={identity['role_name']!r}, "
-            f"server_version_num={server_version_num!r}, "
-            f"server_address={str(server_address_value)!r}, "
-            f"server_port={identity['server_port']!r}"
-        )
-        identity_matches_target = (
-            identity["database_name"] == _POSTGRES_IT_DATABASE_NAME
-            and identity["database_oid"] == _POSTGRES_IT_DATABASE_OID
-            and identity["role_name"] == _POSTGRES_IT_ROLE
-            and server_version_num == _POSTGRES_IT_SERVER_VERSION_NUM
-            and server_is_loopback
-            and identity["server_port"] == _POSTGRES_IT_PORT
-            and str(identity["database_name"]).startswith(_POSTGRES_IT_PREFIX)
-        )
-        expected_transaction_read_only = "on" if read_only else "off"
-        if (
-            not identity_matches_target
-            or default_read_only != "off"
-            or transaction_read_only != expected_transaction_read_only
-        ):
-            raise AssertionError(
-                "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration "
-                "identity/read-only guard mismatch; observed safe fields: "
-                f"{identity_summary}, "
-                f"default_transaction_read_only={default_read_only!r}, "
-                f"transaction_read_only={transaction_read_only!r}; "
-                "URL and credentials are redacted"
-            )
-
-        if not read_only:
-            try:
-                cleanup_identity = gaia_cleanup_identity._database_identity(connection)
-                gaia_cleanup_identity._assert_apply_target(
-                    cleanup_identity, confirm_database=_POSTGRES_IT_DATABASE_NAME
-                )
-            except Exception:
-                raise AssertionError(
-                    "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration target "
-                    "was rejected by the legacy cleanup protected/frozen identity policy; "
-                    "URL and credentials are redacted"
-                ) from None
-    except AssertionError as exc:
-        if "BLOCKED_BY_TEST_DATABASE_IDENTITY" in str(exc):
-            raise
-        raise AssertionError(
-            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration identity/read-only "
-            "probe failed; server details are suppressed"
-        ) from None
     except Exception:
         raise AssertionError(
             "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration identity/read-only "
             "probe failed; server details are suppressed"
         ) from None
 
-    return identity_summary, default_read_only, transaction_read_only
+    checks = {
+        "database_name": identity.database_name == expected.database_name
+        and identity.database_name.startswith(_POSTGRES_IT_PREFIX),
+        "database_oid": identity.database_oid == expected.database_oid,
+        "server_version_num": identity.server_version_num == expected.server_version_num,
+        "role_name": identity.db_user == expected.role_name,
+        "server_address": address is not None and address.is_loopback
+        and address == expected.server_address,
+        "server_port": identity.server_port == expected.server_port,
+        "default_transaction_read_only": default_read_only == "off",
+        "transaction_read_only": transaction_read_only == ("on" if read_only else "off"),
+    }
+    if mismatches := ", ".join(name for name, passed in checks.items() if not passed):
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration identity/read-only "
+            f"guard mismatch ({mismatches}); server values and credentials are redacted"
+        )
+    try:
+        gaia_cleanup_identity._assert_apply_target(identity, confirm_database=expected.database_name)
+    except Exception:
+        raise AssertionError(
+            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration target was rejected "
+            "by the legacy cleanup protected/frozen identity policy; "
+            "URL and credentials are redacted"
+        ) from None
 
 
 def _postgres_integration_session(
@@ -425,41 +480,7 @@ def _postgres_integration_session(
 ) -> Iterator[Session]:
     if not read_only:
         _require_postgres_integration_write_opt_in()
-
-    raw_url = _postgres_integration_raw_url(pytestconfig)
-    if raw_url is None:
-        pytest.skip(
-            "BLOCKED_BY_TEST_DATABASE_IDENTITY: GRANDGOUSIER_TEST_DATABASE_URL is not set; "
-            "no database connection attempted"
-        )
-
-    _reject_application_database_target(raw_url)
-
-    try:
-        database_url = make_url(raw_url)
-        is_postgresql = database_url.get_backend_name() == "postgresql"
-        url_matches_target = (
-            is_postgresql
-            and database_url.host == _POSTGRES_IT_HOST
-            and database_url.port == _POSTGRES_IT_PORT
-            and database_url.database == _POSTGRES_IT_DATABASE_NAME
-            and database_url.username == _POSTGRES_IT_ROLE
-            and _POSTGRES_IT_DATABASE_NAME.startswith(_POSTGRES_IT_PREFIX)
-            and not database_url.query
-        )
-    except Exception:
-        raise AssertionError(
-            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration URL is malformed "
-            "or unsupported; "
-            "URL and credentials are redacted"
-        ) from None
-
-    if not url_matches_target:
-        raise AssertionError(
-            "BLOCKED_BY_TEST_DATABASE_IDENTITY: PostgreSQL integration URL does not match "
-            "the explicitly authorized "
-            "loopback test target; URL and credentials are redacted"
-        )
+    database_url, expected = _postgres_integration_target(pytestconfig)
 
     try:
         engine = create_engine(database_url, echo=False)
@@ -488,15 +509,8 @@ def _postgres_integration_session(
                 "PostgreSQL integration transaction setup failed; connection details are redacted"
             ) from None
 
-        identity_summary, default_read_only, transaction_read_only = (
-            _guard_postgres_integration_connection(connection, read_only=read_only)
-        )
-        print(
-            "PostgreSQL integration guard passed: "
-            f"{identity_summary}, "
-            f"default_transaction_read_only={default_read_only!r}, "
-            f"transaction_read_only={transaction_read_only!r}"
-        )
+        _guard_postgres_integration_connection(connection, expected, read_only=read_only)
+        print("PostgreSQL integration identity/read-only guard passed")
 
         try:
             session = Session(
@@ -645,9 +659,38 @@ class _FakePytestConfig:
         return self.config_path
 
 
-def _write_postgres_test_config(tmp_path: Path, database_url: str) -> Path:
-    path = tmp_path / "integration-test.yaml"
-    path.write_text(f"database:\n  url: {database_url!r}\n", encoding="utf-8")
+_FAKE_POSTGRES_ALPHA = {
+    "database_name": "grandgousier_it_profile_alpha",
+    "database_oid": 41001,
+    "server_version_num": 160011,
+    "role_name": "fixture_alpha",
+    "server_address": "127.0.0.9",
+    "server_port": 55441,
+}
+_FAKE_POSTGRES_BETA = {
+    "database_name": "grandgousier_it_profile_beta",
+    "database_oid": 52002,
+    "server_version_num": 170007,
+    "role_name": "fixture_beta",
+    "server_address": "::1",
+    "server_port": 55442,
+}
+_FAKE_POSTGRES_ALPHA_URL = (
+    "postgresql://fixture_alpha:pg-test-secret-alpha@127.0.0.9:55441/grandgousier_it_profile_alpha"
+)
+_FAKE_POSTGRES_BETA_URL = (
+    "postgresql://fixture_beta:pg-test-secret-beta@[::1]:55442/grandgousier_it_profile_beta"
+)
+
+
+def _write_postgres_test_config(
+    tmp_path: Path, profile: Any = _FAKE_POSTGRES_ALPHA, *, database_url: str | None = None
+) -> Path:
+    path = tmp_path / "integration-test.json"
+    payload = {"postgresql_test_identity": profile}
+    if database_url is not None:
+        payload["database"] = {"url": database_url}
+    path.write_text(json.dumps(payload), encoding="utf-8")
     return path
 
 
@@ -660,40 +703,33 @@ def _set_postgres_write_opt_in(monkeypatch, database_url: str) -> None:
 def _install_fake_postgres_fixture(
     monkeypatch,
     *,
+    profile=_FAKE_POSTGRES_ALPHA,
+    expected_url: str | None = None,
+    application_url: str | None = None,
+    durable: bool = False,
     identity_overrides=None,
     show_overrides=None,
-    cleanup_identity_overrides=None,
-    connection_error: Exception | None = None,
+    driver_failure: str | None = None,
 ):
     events = []
+    address = ipaddress.ip_address(profile["server_address"])
     identity = {
-        "database_name": _POSTGRES_IT_DATABASE_NAME,
-        "database_oid": _POSTGRES_IT_DATABASE_OID,
-        "role_name": _POSTGRES_IT_ROLE,
-        "server_version_num": 180004,
-        "server_address": "127.0.0.1",
-        "server_port": _POSTGRES_IT_PORT,
-    }
-    identity.update(identity_overrides or {})
-    cleanup_identity = {
-        "database_name": _POSTGRES_IT_DATABASE_NAME,
-        "database_oid": _POSTGRES_IT_DATABASE_OID,
-        "db_user": _POSTGRES_IT_ROLE,
-        "server_address": "127.0.0.1",
-        "server_port": _POSTGRES_IT_PORT,
-        "server_version": "18.4",
-        "server_version_num": _POSTGRES_IT_SERVER_VERSION_NUM,
+        "database_name": profile["database_name"],
+        "database_oid": profile["database_oid"],
+        "db_user": profile["role_name"],
+        "server_address": f"{address}/{address.max_prefixlen}",
+        "server_port": profile["server_port"],
+        "server_version": "synthetic PostgreSQL",
+        "server_version_num": profile["server_version_num"],
         "current_schema": "public",
         "database_comment": None,
         "database_allows_connections": True,
         "database_is_template": False,
     }
-    cleanup_identity.update(cleanup_identity_overrides or {})
-    show_values = {
-        "default_transaction_read_only": "off",
-        "transaction_read_only": "off",
-    }
-    show_values.update(show_overrides or {})
+
+    def maybe_fail(operation: str) -> None:
+        if driver_failure == operation:
+            raise RuntimeError(_FAKE_POSTGRES_ALPHA_URL)
 
     class FakeResult:
         def __init__(self, *, row=None, value=None):
@@ -702,9 +738,6 @@ def _install_fake_postgres_fixture(
 
         def mappings(self):
             return self
-
-        def one(self):
-            return self.row
 
         def first(self):
             return self.row
@@ -717,87 +750,130 @@ def _install_fake_postgres_fixture(
             self.is_active = True
 
         def rollback(self):
+            assert self.is_active
             events.append("transaction.rollback")
+            maybe_fail("rollback")
             self.is_active = False
 
     class FakeConnection:
-        def __init__(self):
-            self.transaction = FakeTransaction()
+        def __init__(self, engine):
+            self.engine = engine
+            self.transaction = None
+            self.read_only = False
+
+        def in_transaction(self):
+            return self.transaction is not None and self.transaction.is_active
 
         def begin(self):
+            assert not self.in_transaction()
             events.append("transaction.begin")
+            self.transaction = FakeTransaction()
             return self.transaction
 
+        def rollback(self):
+            self.transaction.rollback()
+
+        def exec_driver_sql(self, statement):
+            assert statement == "SET TRANSACTION READ ONLY" and self.in_transaction()
+            events.append("transaction.read_only")
+            self.read_only = True
+
         def execute(self, statement):
+            assert self.in_transaction()
             query = str(statement).strip().casefold()
-            if "database_comment" in query and "current_schema" in query:
-                events.append("probe.cleanup_identity")
-                return FakeResult(row=cleanup_identity)
-            if query.startswith("select"):
+            if "from pg_catalog.pg_database" in query and "database_comment" in query:
                 events.append("probe.identity")
-                return FakeResult(row=identity)
-            if query == "show default_transaction_read_only":
-                events.append("probe.default_transaction_read_only")
-                return FakeResult(value=show_values["default_transaction_read_only"])
-            if query == "show transaction_read_only":
-                events.append("probe.transaction_read_only")
-                return FakeResult(value=show_values["transaction_read_only"])
+                maybe_fail("probe")
+                return FakeResult(row=identity | (identity_overrides or {}))
+            show_values = {
+                "default_transaction_read_only": "off",
+                "transaction_read_only": "on" if self.read_only else "off",
+            } | (show_overrides or {})
+            if query.startswith("show ") and query[5:] in show_values:
+                events.append(f"probe.{query[5:]}")
+                return FakeResult(value=show_values[query[5:]])
+            if query == "select pg_backend_pid()":
+                events.append("probe.pid")
+                return FakeResult(value=12345)
             raise AssertionError("unexpected fake PostgreSQL query")
 
         def close(self):
             events.append("connection.close")
 
-    connection = FakeConnection()
-
     class FakeEngine:
-        url = make_url(
-            f"postgresql://{_POSTGRES_IT_ROLE}@{_POSTGRES_IT_HOST}:"
-            f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}"
-        )
+        def __init__(self, url):
+            self.url = url
 
         def connect(self):
             events.append("connection.open")
-            if connection_error is not None:
-                raise connection_error
-            return connection
+            maybe_fail("connect")
+            return FakeConnection(self)
 
         def dispose(self):
             events.append("engine.dispose")
 
-    engine = FakeEngine()
-    connection.engine = engine
-
     class FakeSession:
-        def __init__(self, *, bind, join_transaction_mode):
-            assert bind is connection
-            assert join_transaction_mode == "create_savepoint"
+        def __init__(self, *, bind, join_transaction_mode=None, expire_on_commit=True):
+            assert isinstance(bind, FakeConnection)
+            if durable:
+                assert join_transaction_mode is None and expire_on_commit is False
+            else:
+                assert join_transaction_mode == "create_savepoint"
+            self.bind = bind
             events.append("session.create")
+
+        def connection(self):
+            if not self.bind.in_transaction():
+                self.bind.begin()
+            return self.bind
 
         def close(self):
             events.append("session.close")
 
-    def fake_create_engine(_database_url, *, echo):
+    def fake_create_engine(database_url, *, echo, poolclass=None):
         assert echo is False
+        assert poolclass is (NullPool if durable else None)
+        if expected_url is not None:
+            assert database_url == make_url(expected_url)
         events.append("engine.create")
-        return engine
+        return FakeEngine(database_url)
 
     monkeypatch.setattr(sys.modules[__name__], "create_engine", fake_create_engine)
     monkeypatch.setattr(sys.modules[__name__], "Session", FakeSession)
-    return events, connection
+    if durable:
+        monkeypatch.setattr(
+            sys.modules[__name__], "event",
+            SimpleNamespace(listen=lambda *_: None, remove=lambda *_: None),
+        )
+    monkeypatch.setattr(
+        app_settings, "get_settings", lambda: SimpleNamespace(database_url=application_url)
+    )
+    return events
+
+
+def _assert_postgres_test_diagnostics_redacted(capsys, error: BaseException | None = None) -> str:
+    captured = capsys.readouterr()
+    diagnostics = captured.out + captured.err
+    if error is not None:
+        diagnostics += "".join(traceback.format_exception(error))
+    assert "pg-test-secret" not in diagnostics
+    assert "postgresql://" not in diagnostics
+    return captured.out
 
 
 @pytest.mark.parametrize(
     ("test_url", "allow_writes"),
     [
         (None, None),
-        ("postgresql://grandgousier:fake-secret@127.0.0.1:5432/test", None),
+        (_FAKE_POSTGRES_ALPHA_URL, None),
         (None, "1"),
-        ("postgresql://grandgousier:fake-secret@127.0.0.1:5432/test", "0"),
+        (_FAKE_POSTGRES_ALPHA_URL, "0"),
     ],
     ids=["both-missing", "missing-write-allow", "missing-test-url", "write-allow-not-one"],
 )
-def test_postgres_write_requires_both_opt_ins_before_engine_or_connection(
-    monkeypatch, test_url: str | None, allow_writes: str | None
+@pytest.mark.parametrize("durable", [False, True], ids=["normal", "durable"])
+def test_postgres_fixture_requires_both_write_opt_ins_before_config(
+    monkeypatch, tmp_path: Path, test_url: str | None, allow_writes: str | None, durable: bool
 ) -> None:
     monkeypatch.delenv("GRANDGOUSIER_TEST_DATABASE_URL", raising=False)
     monkeypatch.delenv("GRANDGOUSIER_ALLOW_TEST_DB_WRITES", raising=False)
@@ -806,54 +882,19 @@ def test_postgres_write_requires_both_opt_ins_before_engine_or_connection(
         monkeypatch.setenv("GRANDGOUSIER_TEST_DATABASE_URL", test_url)
     if allow_writes is not None:
         monkeypatch.setenv("GRANDGOUSIER_ALLOW_TEST_DB_WRITES", allow_writes)
-    events, _connection = _install_fake_postgres_fixture(monkeypatch)
-
-    generator = _postgres_integration_session(_FakePytestConfig())
-    with pytest.raises(pytest.skip.Exception, match="BLOCKED_BY_TEST_DATABASE_IDENTITY"):
-        next(generator)
-
-    assert events == []
-
-
-@pytest.mark.parametrize(
-    ("test_url", "allow_writes"),
-    [(None, "1"), ("postgresql://grandgousier@127.0.0.1:5432/test", None)],
-    ids=["missing-test-url", "missing-write-allow"],
-)
-def test_durable_postgres_fixture_skips_before_config_or_engine_without_both_opt_ins(
-    monkeypatch, tmp_path: Path, test_url: str | None, allow_writes: str | None
-) -> None:
-    monkeypatch.delenv("GRANDGOUSIER_TEST_DATABASE_URL", raising=False)
-    monkeypatch.delenv("GRANDGOUSIER_ALLOW_TEST_DB_WRITES", raising=False)
-    monkeypatch.delenv("GRANDGOUSIER_DATABASE_URL", raising=False)
-    if test_url is not None:
-        monkeypatch.setenv("GRANDGOUSIER_TEST_DATABASE_URL", test_url)
-    if allow_writes is not None:
-        monkeypatch.setenv("GRANDGOUSIER_ALLOW_TEST_DB_WRITES", allow_writes)
-
-    events = []
+    events = _install_fake_postgres_fixture(monkeypatch, durable=durable)
 
     def forbidden_config_load(*_args, **_kwargs):
         events.append("config.load")
-        raise AssertionError("config must not be loaded without both write opt-ins")
-
-    class FakeEngine:
-        def connect(self):
-            events.append("connection.open")
-            raise AssertionError("connection must not be opened without both write opt-ins")
-
-        def dispose(self):
-            events.append("engine.dispose")
-
-    def fake_create_engine(*_args, **_kwargs):
-        events.append("engine.create")
-        return FakeEngine()
+        pytest.fail("config must not be loaded without both write opt-ins")
 
     monkeypatch.setattr(app_config, "read_config_file", forbidden_config_load)
     monkeypatch.setattr(app_settings, "get_settings", forbidden_config_load)
-    monkeypatch.setattr(sys.modules[__name__], "create_engine", fake_create_engine)
     pytestconfig = _FakePytestConfig(tmp_path / "configured-test.yaml")
-    generator = _durable_persist_only_postgres_harness_impl(pytestconfig, tmp_path)
+    generator = (
+        _durable_persist_only_postgres_harness_impl(pytestconfig, tmp_path)
+        if durable else _postgres_integration_session(pytestconfig)
+    )
 
     with pytest.raises(pytest.skip.Exception, match="BLOCKED_BY_TEST_DATABASE_IDENTITY"):
         next(generator)
@@ -862,304 +903,352 @@ def test_durable_postgres_fixture_skips_before_config_or_engine_without_both_opt
     assert events == []
 
 
-def test_postgres_write_blocks_protected_live_identity_before_yield(
-    monkeypatch,
-) -> None:
-    test_url = (
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-protected-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}"
-    )
-    _set_postgres_write_opt_in(monkeypatch, test_url)
-    events, _connection = _install_fake_postgres_fixture(
-        monkeypatch,
-        cleanup_identity_overrides={"database_comment": "frozen reference snapshot"},
-    )
-
-    generator = _postgres_integration_session(_FakePytestConfig())
-    with pytest.raises(AssertionError, match="BLOCKED_BY_TEST_DATABASE_IDENTITY") as exc:
-        next(generator)
-
-    assert "fake-protected-secret" not in str(exc.value)
-    assert "probe.cleanup_identity" in events
-    assert "session.create" not in events
-    assert events[-3:] == ["transaction.rollback", "connection.close", "engine.dispose"]
-
-
-def test_postgres_test_target_equal_to_application_database_blocks_before_engine(
-    monkeypatch,
-) -> None:
-    test_url = (
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-shared-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}"
-    )
-    _set_postgres_write_opt_in(monkeypatch, test_url)
-    monkeypatch.setenv("GRANDGOUSIER_DATABASE_URL", test_url)
-    events, _connection = _install_fake_postgres_fixture(monkeypatch)
-
-    generator = _postgres_integration_session(_FakePytestConfig())
-    with pytest.raises(AssertionError, match="BLOCKED_BY_TEST_DATABASE_IDENTITY") as exc:
-        next(generator)
-
-    assert "fake-shared-secret" not in str(exc.value)
-    assert events == []
-
-
-def test_postgres_test_target_equal_to_settings_database_blocks_before_engine(
-    monkeypatch, tmp_path: Path
-) -> None:
-    test_url = (
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-test-settings-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}"
-    )
-    _set_postgres_write_opt_in(monkeypatch, test_url)
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text(
-        "GRANDGOUSIER_DATABASE_URL="
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-app-settings-secret@localhost/"
-        f"{_POSTGRES_IT_DATABASE_NAME}\n",
-        encoding="utf-8",
-    )
-    engine_calls = []
-
-    def forbidden_engine(*_args, **_kwargs):
-        engine_calls.append(True)
-        raise AssertionError("engine must not be created")
-
-    monkeypatch.setattr(sys.modules[__name__], "create_engine", forbidden_engine)
-    generator = _postgres_integration_session(_FakePytestConfig())
-    with pytest.raises(AssertionError, match="BLOCKED_BY_TEST_DATABASE_IDENTITY") as exc:
-        next(generator)
-
-    assert "fake-test-settings-secret" not in str(exc.value)
-    assert "fake-app-settings-secret" not in str(exc.value)
-    assert engine_calls == []
-
-
-def test_postgres_test_config_option_precedence_and_source(monkeypatch, tmp_path: Path) -> None:
-    explicit_url = (
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-config-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}"
-    )
-    environment_url = "postgresql://grandgousier:fake-env-secret@127.0.0.1:5432/other"
-    path = _write_postgres_test_config(tmp_path, explicit_url)
-    monkeypatch.setenv("GRANDGOUSIER_TEST_DATABASE_URL", environment_url)
-    monkeypatch.setenv("GRANDGOUSIER_DATABASE_URL", environment_url)
-
-    real_get_settings = app_settings.get_settings
-    settings_calls = []
-
-    def tracked_get_settings(*, config_file=None):
-        settings_calls.append(config_file)
-        return real_get_settings(config_file=config_file)
-
-    monkeypatch.setattr(app_settings, "get_settings", tracked_get_settings)
-    selected = _postgres_integration_raw_url(_FakePytestConfig(path))
-    assert selected == explicit_url
-    assert settings_calls == [path]
-
-    monkeypatch.setattr(
-        app_config,
-        "read_config_file",
-        lambda *_args, **_kwargs: pytest.fail("config file read without the option"),
-    )
-    monkeypatch.setattr(
-        app_settings,
-        "get_settings",
-        lambda **_kwargs: pytest.fail("settings loaded without the option"),
-    )
-    assert _postgres_integration_raw_url(_FakePytestConfig()) == environment_url
-
-
-@pytest.mark.parametrize("failure", ["missing", "invalid", "absent-url", "mismatch"])
-def test_explicit_config_failures_stop_before_engine_creation(
-    monkeypatch, tmp_path: Path, failure: str, capsys
-) -> None:
-    explicit_url = (
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-config-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}"
-    )
-    _set_postgres_write_opt_in(monkeypatch, explicit_url)
-    path = tmp_path / "explicit-test-config.yaml"
-    if failure == "missing":
-        path = tmp_path / "missing-test-config.yaml"
-    elif failure == "invalid":
-        path.write_text("database: [", encoding="utf-8")
-    elif failure == "absent-url":
-        path.write_text("log_level: INFO\n", encoding="utf-8")
-    else:
-        path = _write_postgres_test_config(tmp_path, explicit_url)
-        monkeypatch.setattr(
-            app_settings,
-            "get_settings",
-            lambda **_kwargs: SimpleNamespace(database_url="postgresql://mismatch"),
-        )
-
-    engine_calls = []
-
-    def forbidden_engine(*_args, **_kwargs):
-        engine_calls.append(True)
-        raise AssertionError("engine must not be created")
-
-    monkeypatch.setattr(sys.modules[__name__], "create_engine", forbidden_engine)
-    generator = _postgres_integration_session(_FakePytestConfig(path))
-    with pytest.raises(AssertionError, match="Explicit PostgreSQL integration config") as exc:
-        next(generator)
-
-    assert exc.value.__cause__ is None
-    assert "fake-config-secret" not in str(exc.value)
-    assert engine_calls == []
-    assert "fake-config-secret" not in capsys.readouterr().out
-
-
-def test_postgres_integration_url_rejection_precedes_engine_creation(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
-    wrong_url = (
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-url-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/wrong_test_database"
-    )
-    _set_postgres_write_opt_in(monkeypatch, wrong_url)
-    path = _write_postgres_test_config(tmp_path, wrong_url)
-    engine_calls = []
-
-    def forbidden_engine(*_args, **_kwargs):
-        engine_calls.append(True)
-        raise AssertionError("engine must not be created")
-
-    monkeypatch.setattr(sys.modules[__name__], "create_engine", forbidden_engine)
-    generator = _postgres_integration_session(_FakePytestConfig(path))
-    with pytest.raises(AssertionError, match="does not match the explicitly authorized") as exc:
-        next(generator)
-
-    assert exc.value.__cause__ is None
-    assert "fake-url-secret" not in str(exc.value)
-    assert engine_calls == []
-    assert "fake-url-secret" not in capsys.readouterr().out
-
-
 @pytest.mark.parametrize(
-    ("identity_overrides", "show_overrides"),
+    ("profile", "test_url", "read_only"),
     [
-        ({"database_name": "wrong_database"}, {}),
-        ({}, {"default_transaction_read_only": "on"}),
-        ({}, {"transaction_read_only": "on"}),
+        pytest.param(_FAKE_POSTGRES_ALPHA, _FAKE_POSTGRES_ALPHA_URL, False, id="alpha-env-write"),
+        pytest.param(_FAKE_POSTGRES_BETA, _FAKE_POSTGRES_BETA_URL, True, id="beta-config-read"),
     ],
-    ids=["identity", "default-read-only", "transaction-read-only"],
 )
-def test_postgres_identity_and_readonly_mismatch_precedes_yield(
-    monkeypatch, identity_overrides, show_overrides, capsys
+def test_postgres_fixture_accepts_distinct_declared_profiles(
+    monkeypatch, tmp_path, profile, test_url, read_only, capsys
 ) -> None:
-    _set_postgres_write_opt_in(
-        monkeypatch,
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-guard-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}",
-    )
-    events, _connection = _install_fake_postgres_fixture(
-        monkeypatch,
-        identity_overrides=identity_overrides,
-        show_overrides=show_overrides,
-    )
-    generator = _postgres_integration_session(_FakePytestConfig())
-    with pytest.raises(AssertionError, match="identity/read-only guard mismatch") as exc:
-        next(generator)
+    if read_only:
+        # The explicit connection URL takes precedence over the inherited test URL. Neither
+        # it, nor the effective application URL, supplies the independently declared pins.
+        monkeypatch.setenv("GRANDGOUSIER_TEST_DATABASE_URL", _FAKE_POSTGRES_ALPHA_URL)
+        monkeypatch.setenv("GRANDGOUSIER_DATABASE_URL", _FAKE_POSTGRES_ALPHA_URL)
+        monkeypatch.delenv("GRANDGOUSIER_ALLOW_TEST_DB_WRITES", raising=False)
+        path = tmp_path / "integration-test.yaml"
+        path.write_text(
+            f"database:\n  url: {json.dumps(test_url)}\npostgresql_test_identity:\n"
+            + "".join(f"  {name}: {json.dumps(value)}\n" for name, value in profile.items()),
+            encoding="utf-8",
+        )
+    else:
+        _set_postgres_write_opt_in(monkeypatch, test_url)
+        path = _write_postgres_test_config(tmp_path, profile)
+    events = _install_fake_postgres_fixture(monkeypatch, profile=profile, expected_url=test_url)
 
-    assert "fake-guard-secret" not in str(exc.value)
-    assert "session.create" not in events
-    assert events[-3:] == ["transaction.rollback", "connection.close", "engine.dispose"]
-    assert "fake-guard-secret" not in capsys.readouterr().out
-
-
-def test_postgres_fixture_redacts_connection_errors_and_rolls_back_in_order(
-    monkeypatch, capsys
-) -> None:
-    test_url = (
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-driver-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}"
-    )
-    _set_postgres_write_opt_in(monkeypatch, test_url)
-    events, _connection = _install_fake_postgres_fixture(monkeypatch)
-    generator = _postgres_integration_session(_FakePytestConfig())
-    session = next(generator)
-    assert session is not None
+    pytestconfig = _FakePytestConfig(path)
+    generator = _postgres_integration_session(pytestconfig, read_only=read_only)
+    assert next(generator) is not None
     generator.close()
-    assert events[-4:] == [
-        "session.close",
-        "transaction.rollback",
-        "connection.close",
+
+    assert pytestconfig.option_names == ["--grandgousier-test-config"]
+    assert events == [
+        "engine.create", "connection.open", "transaction.begin",
+        *(["transaction.read_only"] if read_only else []),
+        "probe.identity", "probe.default_transaction_read_only", "probe.transaction_read_only",
+        "session.create", "session.close", "transaction.rollback", "connection.close",
         "engine.dispose",
     ]
-    output = capsys.readouterr().out
-    assert "fake-driver-secret" not in output
-    assert f"database={_POSTGRES_IT_DATABASE_NAME!r}" in output
-    assert "default_transaction_read_only='off'" in output
-    assert "transaction_read_only='off'" in output
+    output = _assert_postgres_test_diagnostics_redacted(capsys)
+    assert "identity/read-only guard passed" in output
     assert "outer transaction rollback completed" in output
 
-    failure_events, _connection = _install_fake_postgres_fixture(
-        monkeypatch,
-        connection_error=RuntimeError(test_url),
+
+@pytest.mark.parametrize("source", ["environment", "settings", "ambiguous-settings"])
+def test_postgres_fixture_blocks_configured_application_target_before_engine(
+    monkeypatch, tmp_path, source, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    application_url = (
+        "postgresql://different_role:pg-test-secret-app@localhost.:55441/"
+        "grandgousier_it_profile_alpha"
     )
-    failed_generator = _postgres_integration_session(_FakePytestConfig())
-    with pytest.raises(AssertionError, match="connection failed") as exc:
-        next(failed_generator)
-    assert test_url not in str(exc.value)
-    assert "fake-driver-secret" not in str(exc.value)
-    assert failure_events[-1] == "engine.dispose"
-    assert "fake-driver-secret" not in capsys.readouterr().out
+    reason = "matches the configured application"
+    if source == "ambiguous-settings":
+        application_url += "?hostaddr=127.0.0.9"
+        reason = "could not safely compare"
+    if source == "environment":
+        monkeypatch.setenv("GRANDGOUSIER_DATABASE_URL", application_url)
+        application_url = None
+    events = _install_fake_postgres_fixture(monkeypatch, application_url=application_url)
+    path = _write_postgres_test_config(tmp_path)
+    with pytest.raises(AssertionError, match=reason) as exc:
+        next(_postgres_integration_session(_FakePytestConfig(path)))
+    assert events == []
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
 
 
 @pytest.mark.parametrize(
-    "server_address",
+    "failure", ["no-option", "missing-file", "malformed-file", "missing-profile", "conflicting-urls"]
+)
+def test_postgres_fixture_rejects_missing_or_invalid_config_before_engine(
+    monkeypatch, tmp_path, failure, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    path = tmp_path / "pg-test-secret-config.yaml"
+    reason = "explicit PostgreSQL integration config is missing or invalid"
+    if failure == "no-option":
+        path = None
+        reason = "--grandgousier-test-config is required"
+    elif failure == "malformed-file":
+        path.write_text("database: [pg-test-secret", encoding="utf-8")
+    elif failure == "missing-profile":
+        path.write_text(json.dumps({"database_url": _FAKE_POSTGRES_ALPHA_URL}), encoding="utf-8")
+    elif failure == "conflicting-urls":
+        path.write_text(json.dumps({
+            "postgresql_test_identity": _FAKE_POSTGRES_ALPHA,
+            "database_url": _FAKE_POSTGRES_ALPHA_URL,
+            "database": {"url": _FAKE_POSTGRES_BETA_URL},
+        }), encoding="utf-8")
+
+    events = _install_fake_postgres_fixture(monkeypatch)
+    generator = _postgres_integration_session(_FakePytestConfig(path))
+    with pytest.raises(AssertionError, match=reason) as exc:
+        next(generator)
+    assert events == []
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+
+
+@pytest.mark.parametrize(
+    "profile",
     [
-        pytest.param("127.0.0.1", id="ipv4-host-string"),
-        pytest.param("127.0.0.1/32", id="ipv4-cidr-string"),
-        pytest.param(ipaddress.IPv4Address("127.0.0.1"), id="ipv4-address-object"),
-        pytest.param("::1", id="ipv6-host-string"),
-        pytest.param("::1/128", id="ipv6-cidr-string"),
-        pytest.param(ipaddress.IPv6Address("::1"), id="ipv6-address-object"),
+        pytest.param({k: v for k, v in _FAKE_POSTGRES_ALPHA.items() if k != "database_oid"},
+                     id="missing-oid"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"unexpected": "pg-test-secret-value"}, id="extra-key"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"database_name": "not_a_test"}, id="prefix"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"role_name": ""}, id="empty-role"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"database_oid": True}, id="boolean-oid"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"database_oid": 2**32}, id="out-of-range-oid"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"server_version_num": "160011"}, id="string-version"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"server_address": "localhost"}, id="nonliteral-address"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"server_address": "192.0.2.1"}, id="nonloopback"),
+        pytest.param(_FAKE_POSTGRES_ALPHA | {"server_port": 65536}, id="out-of-range-port"),
     ],
 )
-def test_postgres_guard_accepts_loopback_ip_and_cidr_forms(
-    monkeypatch, server_address
+def test_postgres_fixture_rejects_invalid_profile_schema_before_engine(
+    monkeypatch, tmp_path, profile, capsys
 ) -> None:
-    _set_postgres_write_opt_in(
-        monkeypatch,
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-guard-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}",
-    )
-    events, _connection = _install_fake_postgres_fixture(
-        monkeypatch,
-        identity_overrides={"server_address": server_address},
-    )
-    generator = _postgres_integration_session(_FakePytestConfig())
-    session = next(generator)
-    assert session is not None
-    generator.close()
-    assert "probe.identity" in events
-    assert events[-4:] == [
-        "session.close",
-        "transaction.rollback",
-        "connection.close",
-        "engine.dispose",
-    ]
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    events = _install_fake_postgres_fixture(monkeypatch)
+    path = _write_postgres_test_config(tmp_path, profile)
+    with pytest.raises(AssertionError, match="complete postgresql_test_identity") as exc:
+        next(_postgres_integration_session(_FakePytestConfig(path)))
+    assert events == []
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
 
 
-def test_postgres_guard_rejects_non_loopback_address(monkeypatch) -> None:
-    _set_postgres_write_opt_in(
-        monkeypatch,
-        f"postgresql://{_POSTGRES_IT_ROLE}:fake-guard-secret@{_POSTGRES_IT_HOST}:"
-        f"{_POSTGRES_IT_PORT}/{_POSTGRES_IT_DATABASE_NAME}",
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param("profile_alpha", "profile_other", id="database"),
+        pytest.param("fixture_alpha", "fixture_other", id="role"),
+        pytest.param("127.0.0.9", "127.0.0.1", id="different-loopback"),
+        pytest.param(":55441", ":55442", id="wrong-port"),
+        pytest.param(":55441", "", id="implicit-port"),
+        pytest.param(":55441", ":bad", id="malformed-port"),
+        pytest.param("profile_alpha", "profile_alpha?host=127.0.0.1", id="query"),
+        pytest.param("postgresql:", "mysql:", id="backend"),
+    ],
+)
+def test_postgres_fixture_rejects_target_before_engine(
+    monkeypatch, tmp_path, before, after, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    path = _write_postgres_test_config(
+        tmp_path, database_url=_FAKE_POSTGRES_ALPHA_URL.replace(before, after)
     )
-    events, _connection = _install_fake_postgres_fixture(
-        monkeypatch,
-        identity_overrides={"server_address": "192.0.2.1"},
+    events = _install_fake_postgres_fixture(monkeypatch)
+    with pytest.raises(AssertionError, match="PostgreSQL integration URL") as exc:
+        next(_postgres_integration_session(_FakePytestConfig(path)))
+    assert events == []
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+
+
+@pytest.mark.parametrize("override", ["PGHOSTADDR", "PGSERVICE", "protected-profile"])
+def test_postgres_fixture_rejects_unsafe_configured_target_before_engine(
+    monkeypatch, tmp_path, override, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    events = _install_fake_postgres_fixture(monkeypatch)
+    if override == "protected-profile":
+        profile = _FAKE_POSTGRES_ALPHA | {"database_name": "grandgousier_it_frozen"}
+        url = _FAKE_POSTGRES_ALPHA_URL.replace("profile_alpha", "frozen")
+        path = _write_postgres_test_config(tmp_path, profile, database_url=url)
+        expected_reason = "protected/frozen target"
+    else:
+        monkeypatch.setenv(override, "192.0.2.1" if override == "PGHOSTADDR" else "pg-test-secret")
+        path = _write_postgres_test_config(tmp_path)
+        expected_reason = "transport target overrides"
+    with pytest.raises(AssertionError, match=expected_reason) as exc:
+        next(_postgres_integration_session(_FakePytestConfig(path)))
+    assert events == []
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+
+
+@pytest.mark.parametrize(
+    ("identity_overrides", "show_overrides", "field"),
+    [
+        ({"database_name": "grandgousier_it_other"}, {}, "database_name"),
+        ({"database_oid": 52002}, {}, "database_oid"),
+        ({"server_version_num": 170007}, {}, "server_version_num"),
+        ({"db_user": "pg-test-secret-observed"}, {}, "role_name"),
+        ({"server_address": "127.0.0.1/32"}, {}, "server_address"),
+        ({"server_address": "192.0.2.1"}, {}, "server_address"),
+        ({"server_address": None}, {}, "server_address"),
+        ({"server_port": 55442}, {}, "server_port"),
+        ({}, {"default_transaction_read_only": "on"}, "default_transaction_read_only"),
+        ({}, {"transaction_read_only": "on"}, "transaction_read_only"),
+    ],
+    ids=[
+        "database", "oid", "version", "role", "other-loopback", "nonloopback", "socket",
+        "port", "default-read-only", "transaction-read-only",
+    ],
+)
+def test_postgres_fixture_blocks_identity_and_transaction_mismatches_before_yield(
+    monkeypatch, tmp_path, identity_overrides, show_overrides, field, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    events = _install_fake_postgres_fixture(
+        monkeypatch, identity_overrides=identity_overrides, show_overrides=show_overrides
     )
-    generator = _postgres_integration_session(_FakePytestConfig())
-    with pytest.raises(AssertionError, match="identity/read-only guard mismatch"):
-        next(generator)
+    path = _write_postgres_test_config(tmp_path)
+    with pytest.raises(AssertionError, match=rf"identity/read-only guard mismatch \({field}\)") as exc:
+        next(_postgres_integration_session(_FakePytestConfig(path)))
 
     assert "session.create" not in events
     assert events[-3:] == ["transaction.rollback", "connection.close", "engine.dispose"]
+    assert events.count("transaction.rollback") == 1
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["write", "read-only"])
+def test_postgres_fixture_blocks_protected_live_identity_before_yield(
+    monkeypatch, tmp_path, read_only, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    events = _install_fake_postgres_fixture(
+        monkeypatch, identity_overrides={"database_comment": "frozen reference pg-test-secret"}
+    )
+    path = _write_postgres_test_config(tmp_path)
+    generator = _postgres_integration_session(_FakePytestConfig(path), read_only=read_only)
+    with pytest.raises(AssertionError, match="protected/frozen identity policy") as exc:
+        next(generator)
+    assert "probe.identity" in events
+    assert "session.create" not in events
+    assert events[-3:] == ["transaction.rollback", "connection.close", "engine.dispose"]
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+
+
+@pytest.mark.parametrize(
+    ("operation", "reason"),
+    [("connect", "connection failed"), ("probe", "probe failed"), ("rollback", "cleanup failed")],
+)
+def test_postgres_fixture_redacts_driver_errors_and_tears_down(
+    monkeypatch, tmp_path, operation, reason, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    events = _install_fake_postgres_fixture(monkeypatch, driver_failure=operation)
+    path = _write_postgres_test_config(tmp_path)
+    generator = _postgres_integration_session(_FakePytestConfig(path))
+    if operation == "rollback":
+        assert next(generator) is not None
+        with pytest.raises(AssertionError, match=reason) as exc:
+            generator.close()
+        assert events[-4:] == [
+            "session.close", "transaction.rollback", "connection.close", "engine.dispose",
+        ]
+    else:
+        with pytest.raises(AssertionError, match=reason) as exc:
+            next(generator)
+        assert "session.create" not in events
+        assert events[-3:] == (
+            ["engine.create", "connection.open", "engine.dispose"] if operation == "connect"
+            else ["transaction.rollback", "connection.close", "engine.dispose"]
+        )
+    output = _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+    if operation == "rollback":
+        assert "outer transaction rollback completed" not in output
+
+
+def test_postgres_fixture_durable_rechecks_profile_and_rolls_back_each_connection(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_BETA_URL)
+    backend_changes = {}
+    events = _install_fake_postgres_fixture(
+        monkeypatch, profile=_FAKE_POSTGRES_BETA, durable=True, identity_overrides=backend_changes,
+        expected_url=_FAKE_POSTGRES_BETA_URL,
+    )
+    path = _write_postgres_test_config(tmp_path, _FAKE_POSTGRES_BETA)
+    generator = _durable_persist_only_postgres_harness_impl(_FakePytestConfig(path), tmp_path)
+    harness = next(generator)
+    assert events == ["engine.create"]
+
+    with harness.session() as (session, backend_pid):
+        assert session is not None and backend_pid == 12345
+        assert events[-4:] == [
+            "probe.pid", "transaction.rollback", "session.create", "transaction.begin",
+        ]
+    assert events[-3:] == ["session.close", "transaction.rollback", "connection.close"]
+
+    start = len(events)
+    with harness.session(read_only=True) as (session, _):
+        assert session is not None
+    assert events[start:] == [
+        "connection.open", "transaction.begin", "transaction.read_only", "probe.identity",
+        "probe.default_transaction_read_only", "probe.transaction_read_only", "probe.pid",
+        "session.create", "session.close", "transaction.rollback", "connection.close",
+    ]
+
+    backend_changes["database_oid"] = _FAKE_POSTGRES_ALPHA["database_oid"]
+    start = len(events)
+    with pytest.raises(AssertionError, match="guard/probe failed") as exc:
+        with harness.session(read_only=True):
+            pytest.fail("durable fixture yielded a session after identity drift")
+    assert events[start:] == [
+        "connection.open", "transaction.begin", "transaction.read_only", "probe.identity",
+        "probe.default_transaction_read_only", "probe.transaction_read_only",
+        "transaction.rollback", "connection.close",
+    ]
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+    with pytest.raises(AssertionError, match="fixture stopped"):
+        with harness.session():
+            pytest.fail("durable fixture reopened after a safety stop")
+    with pytest.raises(AssertionError, match="cleanup was not retried"):
+        generator.close()
+    assert harness.safety_stop is True
+    assert harness.cleanup_started is False
+    assert events.count("connection.open") == 3
+    assert events[-1] == "engine.dispose"
+
+
+def test_postgres_fixture_durable_requires_matching_config_before_engine(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_BETA_URL)
+    events = _install_fake_postgres_fixture(monkeypatch, durable=True)
+    path = _write_postgres_test_config(tmp_path, _FAKE_POSTGRES_ALPHA)
+    generator = _durable_persist_only_postgres_harness_impl(
+        _FakePytestConfig(path), tmp_path
+    )
+    with pytest.raises(AssertionError, match="does not match the explicitly authorized") as exc:
+        next(generator)
+    assert events == []
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
+
+
+def test_postgres_fixture_durable_rollback_failure_stops_without_retry(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    _set_postgres_write_opt_in(monkeypatch, _FAKE_POSTGRES_ALPHA_URL)
+    events = _install_fake_postgres_fixture(monkeypatch, durable=True, driver_failure="rollback")
+    path = _write_postgres_test_config(tmp_path)
+    generator = _durable_persist_only_postgres_harness_impl(_FakePytestConfig(path), tmp_path)
+    harness = next(generator)
+
+    with pytest.raises(AssertionError, match="guard transaction rollback failed") as exc:
+        with harness.session():
+            pytest.fail("durable fixture yielded a session after rollback failure")
+    with pytest.raises(AssertionError, match="cleanup was not retried"):
+        generator.close()
+    assert "session.create" not in events
+    assert events[-3:] == ["transaction.rollback", "connection.close", "engine.dispose"]
+    assert events.count("transaction.rollback") == 1
+    _assert_postgres_test_diagnostics_redacted(capsys, exc.value)
 
 
 def _sha(path: Path) -> str:
@@ -3438,8 +3527,9 @@ class _SyntheticStage1AssetProvider:
 class _DurablePersistOnlyPostgresHarness:
     """Guard each NullPool backend independently; sessions have no enclosing transaction."""
 
-    def __init__(self, engine) -> None:
+    def __init__(self, engine, expected_identity: _PostgresIntegrationIdentity | None = None) -> None:
         self.engine = engine
+        self._expected_identity = expected_identity
         self.cases: list[_DurablePersistOnlyCase] = []
         self.backend_pids: list[int] = []
         self.safety_stop = False
@@ -3570,6 +3660,8 @@ class _DurablePersistOnlyPostgresHarness:
         )
 
     def _open_guarded_connection(self, *, read_only: bool = False):
+        if self.safety_stop or self._expected_identity is None:
+            raise AssertionError("Durable PostgreSQL fixture stopped; no connection attempted")
         try:
             connection = self.engine.connect()
         except Exception:
@@ -3579,40 +3671,51 @@ class _DurablePersistOnlyPostgresHarness:
             connection.begin()
             if read_only:
                 connection.exec_driver_sql("SET TRANSACTION READ ONLY")
-            _guard_postgres_integration_connection(connection, read_only=read_only)
+            _guard_postgres_integration_connection(
+                connection, self._expected_identity, read_only=read_only
+            )
             backend_pid = int(connection.execute(text("SELECT pg_backend_pid()")).scalar_one())
-            if not read_only:
-                connection.rollback()
         except Exception:
             self.safety_stop = True
+            self._rollback_and_close(connection)
+            raise AssertionError(
+                "BLOCKED_BY_TEST_DATABASE_IDENTITY: durable PostgreSQL guard/probe failed; "
+                "no session created"
+            ) from None
+        if not read_only:
             try:
-                connection.close()
+                connection.rollback()
             except Exception:
-                pass
-            raise AssertionError("Durable PostgreSQL guard/probe failed; no session created") from None
+                self.safety_stop = True
+                self._rollback_and_close(connection, rollback=False)
+                raise AssertionError(
+                    "Durable PostgreSQL guard transaction rollback failed; state uncertain"
+                ) from None
         self.backend_pids.append(backend_pid)
         return connection, backend_pid
+
+    def _rollback_and_close(self, connection, *, rollback: bool = True) -> None:
+        failed = False
+        try:
+            if rollback and connection.in_transaction():
+                connection.rollback()
+        except Exception:
+            failed = True
+        try:
+            connection.close()
+        except Exception:
+            failed = True
+        if failed:
+            self.safety_stop = True
+            raise AssertionError("Durable PostgreSQL rollback/close failed; state uncertain") from None
 
     @contextmanager
     def connection(self, *, read_only: bool = False) -> Iterator[tuple[Any, int]]:
         connection, backend_pid = self._open_guarded_connection(read_only=read_only)
-        failure = False
         try:
             yield connection, backend_pid
         finally:
-            try:
-                if connection.in_transaction():
-                    connection.rollback()
-            except Exception:
-                failure = True
-                self.safety_stop = True
-            try:
-                connection.close()
-            except Exception:
-                failure = True
-                self.safety_stop = True
-            if failure:
-                raise AssertionError("Durable PostgreSQL rollback/close failed; state uncertain") from None
+            self._rollback_and_close(connection)
 
     @contextmanager
     def session(
@@ -3622,12 +3725,20 @@ class _DurablePersistOnlyPostgresHarness:
         unit_commit_gate_case: _DurablePersistOnlyCase | None = None,
     ) -> Iterator[tuple[Session, int]]:
         with self.connection(read_only=read_only) as (connection, backend_pid):
+            session = None
             try:
                 session = Session(bind=connection, expire_on_commit=False)
+                unit_connection = session.connection()
             except Exception:
                 self.safety_stop = True
-                raise AssertionError("Durable PostgreSQL Session setup failed; details redacted") from None
-            unit_connection = session.connection()
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception:
+                        pass  # Already stopped; the connection context still tears down.
+                raise AssertionError(
+                    "Durable PostgreSQL Session setup failed; details redacted"
+                ) from None
             pending: dict[int, tuple[_DurablePersistOnlyCase, dict[str, Any]]] = {}
             before_commit_listener = None
 
@@ -4479,41 +4590,14 @@ def durable_persist_only_postgres_harness(pytestconfig, tmp_path: Path):
 
 def _durable_persist_only_postgres_harness_impl(pytestconfig, tmp_path: Path):
     _require_postgres_integration_write_opt_in()
-
-    config_path = pytestconfig.getoption("--grandgousier-test-config")
-    if not config_path:
-        raise AssertionError(
-            "Durable PostgreSQL tests require the explicit --grandgousier-test-config option"
-        )
-    raw_url = _postgres_integration_raw_url(pytestconfig)
-    if raw_url is None:
-        raise AssertionError("Explicit durable PostgreSQL test config returned no database URL")
-    _reject_application_database_target(raw_url)
-    try:
-        database_url = make_url(raw_url)
-        url_matches_target = (
-            database_url.get_backend_name() == "postgresql"
-            and database_url.host == _POSTGRES_IT_HOST
-            and database_url.port == _POSTGRES_IT_PORT
-            and database_url.database == _POSTGRES_IT_DATABASE_NAME
-            and database_url.username == _POSTGRES_IT_ROLE
-            and not database_url.query
-        )
-    except Exception:
-        raise AssertionError(
-            "Durable PostgreSQL test URL is malformed or unsupported; URL is redacted"
-        ) from None
-    if not url_matches_target:
-        raise AssertionError(
-            "Durable PostgreSQL test URL failed the explicit target pre-pin; no connection attempted"
-        )
+    database_url, expected = _postgres_integration_target(pytestconfig)
     try:
         engine = create_engine(database_url, echo=False, poolclass=NullPool)
     except Exception:
         raise AssertionError(
             "Durable PostgreSQL engine setup failed; connection details are redacted"
         ) from None
-    harness = _DurablePersistOnlyPostgresHarness(engine)
+    harness = _DurablePersistOnlyPostgresHarness(engine, expected)
     try:
         yield harness
     finally:
@@ -4525,7 +4609,12 @@ def _durable_persist_only_postgres_harness_impl(pytestconfig, tmp_path: Path):
                 )
             harness.cleanup()
         finally:
-            engine.dispose()
+            try:
+                engine.dispose()
+            except Exception:
+                raise AssertionError(
+                    "Durable PostgreSQL engine disposal failed; details redacted"
+                ) from None
 
 
 def _make_durable_synthetic_stage1_product(
