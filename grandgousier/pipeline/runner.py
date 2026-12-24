@@ -123,6 +123,7 @@ from grandgousier.archive.fields_series import (
 
 
 PIPELINE_RECIPE_VERSION = CURRENT_PIPELINE_RECIPE_VERSION
+WORKING_GAIA_CATALOG_PROVENANCE_VERSION = 2
 NO_USABLE_FRAMES_STATUS = "DONE_NO_SCIENCE_FRAMES"
 FAILED_PRECONDITION_ENSEMBLE_STATUS = "FAILED_PRECONDITION_ENSEMBLE"
 
@@ -579,7 +580,8 @@ def _working_catalog_neighbor_completeness_proven(
         return False
 
     return (
-        provenance.get("catalog_name") == "gaia_dr3"
+        provenance.get("provenance_version") == WORKING_GAIA_CATALOG_PROVENANCE_VERSION
+        and provenance.get("catalog_name") == "gaia_dr3"
         and provenance.get("query_mode") == "field_union"
         and provenance.get("fetch_status") == "SUCCEEDED_COMPLETE"
         and provenance.get("fetch_complete") is True

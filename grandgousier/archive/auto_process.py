@@ -56,6 +56,7 @@ from grandgousier.pipeline.recipe_contracts import (
 )
 from grandgousier.pipeline.runner import (
     FAILED_PRECONDITION_ENSEMBLE_STATUS,
+    WORKING_GAIA_CATALOG_PROVENANCE_VERSION,
     EnsemblePreconditionError,
     FieldPipelineConfig,
     PipelineRunResult,
@@ -68,6 +69,8 @@ from grandgousier.calibration.photometric_policy import (
     resolve_color_calibration_policy,
 )
 from grandgousier.catalogs import reference_photometry as reference_photometry_module
+from grandgousier.catalogs.gaia_query import GAIA_WORKING_CATALOG_DEFAULT_MAXREC
+from grandgousier.catalogs.gaia_uws import safe_server_message
 from grandgousier.catalogs.reference_photometry import (
     create_reference_photometry_csv,
     import_reference_photometry,
@@ -522,7 +525,7 @@ def process_archive_path(
     auto_catalog_query: bool = True,
     auto_catalog_margin_arcmin: float = 2.0,
     auto_catalog_mag_limit: float | None = None,
-    auto_catalog_max_rows_per_frame: int = 50000,
+    auto_catalog_max_rows_per_frame: int = GAIA_WORKING_CATALOG_DEFAULT_MAXREC,
     auto_catalog_query_mode: str = "frame_union",
     auto_catalog_max_radius_deg: float | None = None,
     auto_catalog_timeout_sec: float | None = 120.0,
@@ -1026,6 +1029,7 @@ def process_archive_path(
                             maxrec=auto_catalog_max_rows_per_frame,
                             max_radius_deg=effective_auto_catalog_max_radius_deg,
                             timeout_sec=auto_catalog_timeout_sec,
+                            target_source_id=target_source_id,
                         )
                     else:
                         working_catalog, catalog_row = _reuse_auto_working_catalog(
@@ -1057,7 +1061,7 @@ def process_archive_path(
                         )
                         working_catalog = GaiaWorkingCatalog()
                         working_catalog_provenance = {
-                            "provenance_version": 1,
+                            "provenance_version": WORKING_GAIA_CATALOG_PROVENANCE_VERSION,
                             "field_id": field_id,
                             "field_frame_count": len(set(catalog_frame_ids)),
                             "reuse_mode": "empty_catalog_debug_fallback",
@@ -1802,6 +1806,7 @@ def process_archive_summary_rows(result: ProcessArchiveResult) -> list[dict[str,
                 {"section": "catalog", "metric": "effective_query_mode", "value": item.get("effective_query_mode")},
                 {"section": "catalog", "metric": "mag_limit", "value": item.get("mag_limit")},
                 {"section": "catalog", "metric": "max_radius_deg", "value": item.get("max_radius_deg")},
+                {"section": "catalog", "metric": "maxrec", "value": item.get("maxrec")},
                 {"section": "catalog", "metric": "selected_frames", "value": item.get("selected_frames")},
                 {"section": "catalog", "metric": "raw_cones", "value": item.get("raw_cones")},
                 {
@@ -1809,6 +1814,17 @@ def process_archive_summary_rows(result: ProcessArchiveResult) -> list[dict[str,
                     "metric": "unique_footprints",
                     "value": item.get("unique_footprints", item.get("cone_count")),
                 },
+                {
+                    "section": "catalog",
+                    "metric": "covering_cone_count",
+                    "value": item.get("covering_cone_count"),
+                },
+                {
+                    "section": "catalog",
+                    "metric": "statement_timeout_splits",
+                    "value": item.get("statement_timeout_splits"),
+                },
+                {"section": "catalog", "metric": "overflow_splits", "value": item.get("overflow_splits")},
                 {"section": "catalog", "metric": "row_limit_reached_cones", "value": item.get("row_limit_reached_cones")},
                 {"section": "catalog", "metric": "logical_queries", "value": item.get("logical_queries")},
                 {"section": "catalog", "metric": "physical_parts", "value": item.get("physical_parts")},
@@ -1827,6 +1843,12 @@ def process_archive_summary_rows(result: ProcessArchiveResult) -> list[dict[str,
                     ),
                 },
                 {"section": "catalog", "metric": "provider_failures", "value": item.get("provider_failures")},
+                {
+                    "section": "catalog",
+                    "metric": "provider_failure_details",
+                    "value": item.get("provider_failure_details"),
+                },
+                {"section": "catalog", "metric": "failure_type", "value": item.get("failure_type")},
                 {"section": "catalog", "metric": "inserted_or_updated", "value": item.get("inserted_or_updated")},
                 {"section": "catalog", "metric": "failed_frames", "value": item.get("failed_frames")},
                 {"section": "catalog", "metric": "failed_footprint_reasons", "value": item.get("failed_footprint_reasons")},
@@ -4224,7 +4246,7 @@ def _working_catalog_frame_scope_sha256(frame_ids: Iterable[int]) -> str:
 
 
 def _working_catalog_footprint_sha256(gaia_query: Any, cones: Iterable[Any]) -> str:
-    """Hash the exact normalized WCS-cone union sent to the transient Gaia fetch."""
+    """Hash the exact requested WCS-cone union, not the TAP covering cones."""
 
     normalized_cones = gaia_query._normalise_working_cones(cones)
     exact_float_payload = [
@@ -4234,20 +4256,23 @@ def _working_catalog_footprint_sha256(gaia_query: Any, cones: Iterable[Any]) -> 
     return _working_catalog_hash_json(exact_float_payload)
 
 
-def _complete_working_catalog_fetch_counts(diagnostics: dict[str, Any], unique: Any) -> bool:
+def _complete_working_catalog_fetch_counts(
+    diagnostics: dict[str, Any], unique: Any, *, covering_cone_count: int
+) -> bool:
     logical = diagnostics.get("logical_queries")
     physical = diagnostics.get("physical_parts")
     attempts = diagnostics.get("provider_attempts")
     received = diagnostics.get("rows_received")
+    max_parts = diagnostics.get("max_physical_parts")
     return (
-        all(type(value) is int for value in (logical, physical, attempts, received, unique))
+        all(type(value) is int for value in (logical, physical, attempts, received, unique, max_parts))
         and logical == 1
-        and logical <= physical <= attempts
+        and covering_cone_count <= physical <= min(attempts, max_parts)
         and 0 <= unique <= received
     )
 
 
-def _auto_working_catalog_fetch_provenance(
+def _auto_working_catalog_query_provenance(
     *,
     gaia_query: Any,
     field_id: int,
@@ -4257,23 +4282,84 @@ def _auto_working_catalog_fetch_provenance(
     mag_limit: float | None,
     max_radius_deg: float,
     maxrec: int,
+) -> dict[str, Any]:
+    requested_columns = list(gaia_query.GAIA_WORKING_CATALOG_COLUMNS)
+    unique_footprints = len(gaia_query._normalise_working_cones(cones))
+    coverage_plan = gaia_query.plan_gaia_working_catalog_coverage(
+        cones, max_radius_deg=max_radius_deg
+    )
+    return {
+        "provenance_version": WORKING_GAIA_CATALOG_PROVENANCE_VERSION,
+        "field_id": int(field_id),
+        "field_frame_count": len(set(frame_ids)),
+        "query_mode": "field_union",
+        "frame_scope_sha256": _working_catalog_frame_scope_sha256(frame_ids),
+        "footprint_sha256": _working_catalog_footprint_sha256(gaia_query, cones),
+        "raw_cones": len(cones),
+        "unique_footprints": unique_footprints,
+        "coverage_plan": coverage_plan,
+        "coverage_plan_sha256": _working_catalog_hash_json(coverage_plan),
+        "catalog_name": "gaia_dr3",
+        "gaia_release": gaia_query.GAIA_DR3_RELEASE,
+        "gaia_table": gaia_query.GAIA_DR3_TABLE,
+        "requested_columns": requested_columns,
+        "requested_columns_sha256": _working_catalog_hash_json(requested_columns),
+        "margin_arcmin": float(margin_arcmin),
+        "magnitude_limit": float(mag_limit) if mag_limit is not None else None,
+        "max_radius_deg": float(max_radius_deg),
+        "maxrec": int(maxrec),
+    }
+
+
+def _working_catalog_provider_failures(
+    diagnostics: dict[str, Any],
+) -> tuple[int, int, list[dict[str, Any]]]:
+    """Project only bounded, typed TAP diagnostics; never copy a raw job or response."""
+    failures = diagnostics.get("provider_failures")
+    failures = failures if isinstance(failures, list) else []
+    omitted = diagnostics.get("provider_failures_omitted")
+    total = len(failures) + (omitted if type(omitted) is int and omitted > 0 else 0)
+    details = []
+    for failure in failures[:100]:
+        if not isinstance(failure, dict):
+            continue
+        record: dict[str, Any] = {}
+        for key in (
+            "provider", "category", "stage", "phase", "server_error_code", "server_message",
+            "error",
+        ):
+            value = failure.get(key)
+            if isinstance(value, str):
+                record[key] = safe_server_message(value)[:240]
+            elif key in failure and value is None:
+                record[key] = None
+        for key in ("http_status", "executionduration"):
+            value = failure.get(key)
+            if key in failure and (value is None or (type(value) is int and value >= 0)):
+                record[key] = value
+        if record:
+            details.append(record)
+    return total, total - len(details), details
+
+
+def _auto_working_catalog_fetch_provenance(
+    *,
+    request: dict[str, Any],
     diagnostics: dict[str, Any],
     fetch_status: str,
-    fetch_complete: bool,
     unique_rows: int | None,
     elapsed_seconds: float | None,
+    timeout_sec: float | None,
 ) -> dict[str, Any]:
-    provider_failures = diagnostics.get("provider_failures") or []
+    provider_failures, failures_omitted, failure_details = _working_catalog_provider_failures(
+        diagnostics
+    )
     providers_used = []
-    providers_attempted = []
     for provider in diagnostics.get("providers_used") or []:
         if isinstance(provider, str) and provider and provider not in providers_used:
             providers_used.append(provider)
-            if provider not in providers_attempted:
-                providers_attempted.append(provider)
-    for failure in provider_failures:
-        if not isinstance(failure, dict):
-            continue
+    providers_attempted = list(providers_used)
+    for failure in failure_details:
         provider = failure.get("provider")
         if isinstance(provider, str) and provider and provider not in providers_attempted:
             providers_attempted.append(provider)
@@ -4286,46 +4372,34 @@ def _auto_working_catalog_fetch_provenance(
         }
     )
     rows_received = int(diagnostics.get("rows_received") or 0)
-    duplicate_rows = None
-    if unique_rows is not None:
-        unique_rows = int(unique_rows)
-        if unique_rows > rows_received:
-            raise ValueError("Gaia fetch unique rows exceed rows received")
-        duplicate_rows = rows_received - unique_rows
-    partial_rows_discarded = bool(diagnostics.get("partial_rows_discarded", False))
+    reported_plan = diagnostics.get("coverage_plan")
+    plan_matches = (
+        reported_plan == request["coverage_plan"]
+        and _working_catalog_hash_json(reported_plan) == request["coverage_plan_sha256"]
+    )
+    covering_cone_count = len(request["coverage_plan"]["covering_cones"])
     complete = (
-        fetch_complete
+        fetch_status == "SUCCEEDED_COMPLETE"
+        and plan_matches
+        and diagnostics.get("maxrec") == request["maxrec"]
+        and diagnostics.get("raw_cones") == request["raw_cones"]
+        and diagnostics.get("unique_footprints") == request["unique_footprints"]
         and diagnostics.get("coverage_complete") is True
         and diagnostics.get("partial_rows_discarded") is False
-        and _complete_working_catalog_fetch_counts(diagnostics, unique_rows)
+        and _complete_working_catalog_fetch_counts(
+            diagnostics, unique_rows, covering_cone_count=covering_cone_count
+        )
     )
-    raw_cones = int(diagnostics.get("raw_cones", len(cones)))
-    unique_footprints = diagnostics.get("unique_footprints")
-    if unique_footprints is None:
-        unique_footprints = diagnostics.get("cone_count")
-    if unique_footprints is None:
-        unique_footprints = len(gaia_query._normalise_working_cones(cones))
-    unique_footprints = int(unique_footprints)
+    unique_rows = unique_rows if complete else None
+    margin_arcmin = request["margin_arcmin"]
+    split_limit_reached = diagnostics.get("split_limit_reached")
     return {
-        "provenance_version": 1,
-        "field_id": int(field_id),
-        "field_frame_count": len(set(int(value) for value in frame_ids)),
-        "query_mode": "field_union",
+        **request,
+        "coverage_plan": request["coverage_plan"] if plan_matches else None,
+        "coverage_plan_sha256": request["coverage_plan_sha256"] if plan_matches else None,
+        "covering_cone_count": covering_cone_count if plan_matches else None,
         "new_source_search_performed": bool(diagnostics.get("provider_attempts")),
         "coverage_complete": complete,
-        "frame_scope_sha256": _working_catalog_frame_scope_sha256(frame_ids),
-        "footprint_sha256": _working_catalog_footprint_sha256(gaia_query, cones),
-        "catalog_name": "gaia_dr3",
-        "gaia_release": gaia_query.GAIA_DR3_RELEASE,
-        "gaia_table": gaia_query.GAIA_DR3_TABLE,
-        "requested_columns": list(gaia_query.GAIA_WORKING_CATALOG_COLUMNS),
-        "requested_columns_sha256": _working_catalog_hash_json(
-            list(gaia_query.GAIA_WORKING_CATALOG_COLUMNS)
-        ),
-        "margin_arcmin": float(margin_arcmin),
-        "magnitude_limit": float(mag_limit) if mag_limit is not None else None,
-        "max_radius_deg": float(max_radius_deg),
-        "maxrec": int(maxrec),
         "fetch_status": (
             "FAILED" if fetch_status == "SUCCEEDED_COMPLETE" and not complete else fetch_status
         ),
@@ -4334,26 +4408,35 @@ def _auto_working_catalog_fetch_provenance(
             float(elapsed_seconds) if elapsed_seconds is not None else None
         ),
         "logical_acquisitions": 1,
-        "raw_cones": raw_cones,
-        "cone_count": unique_footprints,
-        "unique_footprints": unique_footprints,
+        "cone_count": request["unique_footprints"],
+        "max_subdivision_depth": diagnostics.get("max_subdivision_depth"),
+        "max_physical_parts": diagnostics.get("max_physical_parts"),
+        "gaia_timeout_sec": timeout_sec if timeout_sec is not None and math.isfinite(timeout_sec) else None,
+        "split_limit_reached": (
+            split_limit_reached
+            if split_limit_reached in ("max_physical_parts", "max_subdivision_depth", "spatial_resolution")
+            else None
+        ),
         "logical_queries": int(diagnostics.get("logical_queries") or 0),
         "physical_parts": int(diagnostics.get("physical_parts") or 0),
         "provider_attempts": int(diagnostics.get("provider_attempts") or 0),
         "providers_used": providers_used,
         "providers_attempted": providers_attempted,
-        "provider_failures": len(provider_failures),
+        "provider_failures": provider_failures,
+        "provider_failures_omitted": failures_omitted,
+        "provider_failure_details": failure_details,
         "rows_received": rows_received,
         "unique_rows": unique_rows,
         "unique_sources": unique_rows,
         "field_acquisition_unique_identity_count": unique_rows,
         "working_catalog_sources": unique_rows,
-        "duplicate_rows": duplicate_rows,
+        "duplicate_rows": rows_received - unique_rows if unique_rows is not None else None,
         "overflow_splits": int(diagnostics.get("overflow_splits") or 0),
+        "statement_timeout_splits": int(diagnostics.get("statement_timeout_splits") or 0),
         "overflow_occurred": bool(overflow_events or diagnostics.get("overflow_splits")),
         "overflow_event_count": len(overflow_events),
         "overflow_statuses": overflow_statuses,
-        "partial_rows_discarded": partial_rows_discarded,
+        "partial_rows_discarded": bool(diagnostics.get("partial_rows_discarded", False)),
         "position_policy": {
             "coordinate_frame": "ICRS",
             "catalog_position_columns": ["ra", "dec"],
@@ -4620,6 +4703,7 @@ def _prepare_auto_working_catalog(
     maxrec: int,
     max_radius_deg: float,
     timeout_sec: float | None,
+    target_source_id: str | None = None,
 ) -> tuple[Any | None, dict[str, Any]]:
     """Acquire one bounded, transient Gaia DR3 catalog for a persistent field."""
 
@@ -4651,6 +4735,11 @@ def _prepare_auto_working_catalog(
         return None, row
 
     catalog = None
+    keep_catalog = False
+    request = None
+    provenance = None
+    diagnostics: dict[str, Any] = {}
+    timeout: float | None = None
     fetch_elapsed_seconds: float | None = None
     try:
         margin_arcmin = float(margin_arcmin)
@@ -4697,6 +4786,16 @@ def _prepare_auto_working_catalog(
             row["status"] = "FAILED_FOOTPRINTS"
             return None, row
 
+        request = _auto_working_catalog_query_provenance(
+            gaia_query=gaia_query,
+            field_id=field_id,
+            frame_ids=selected_frame_ids,
+            cones=cones,
+            margin_arcmin=margin_arcmin,
+            mag_limit=mag_limit,
+            maxrec=maxrec,
+            max_radius_deg=max_radius_deg,
+        )
         timeout = 120.0 if timeout_sec is None else float(timeout_sec)
         fetch_started = time.perf_counter()
         try:
@@ -4712,43 +4811,13 @@ def _prepare_auto_working_catalog(
             )
         finally:
             fetch_elapsed_seconds = float(time.perf_counter() - fetch_started)
-        provider_failures = diagnostics.get("provider_failures") or []
-        overflow_splits = int(diagnostics.get("overflow_splits") or 0)
-        unique_rows = len(catalog)
-        rows_received = int(diagnostics.get("rows_received") or 0)
-        fetch_diagnostics = {
-            "raw_cones": int(diagnostics.get("raw_cones", len(cones))),
-            "unique_footprints": int(
-                diagnostics.get("unique_footprints", row["unique_footprints"])
-            ),
-            "logical_queries": int(diagnostics.get("logical_queries") or 0),
-            "physical_parts": int(diagnostics.get("physical_parts") or 0),
-            "provider_attempts": int(diagnostics.get("provider_attempts") or 0),
-            "provider_failures": len(provider_failures),
-            "providers_used": list(diagnostics.get("providers_used") or []),
-            "overflow_splits": overflow_splits,
-            "rows_received": rows_received,
-            "unique_sources": unique_rows,
-            "duplicate_rows": rows_received - unique_rows,
-            "working_catalog_sources": unique_rows,
-            "partial_rows_discarded": bool(
-                diagnostics.get("partial_rows_discarded", False)
-            ),
-        }
         provenance = _auto_working_catalog_fetch_provenance(
-            gaia_query=gaia_query,
-            field_id=field_id,
-            frame_ids=selected_frame_ids,
-            cones=cones,
-            margin_arcmin=margin_arcmin,
-            mag_limit=mag_limit,
-            max_radius_deg=max_radius_deg,
-            maxrec=maxrec,
+            request=request,
             diagnostics=diagnostics,
             fetch_status="SUCCEEDED_COMPLETE",
-            fetch_complete=True,
-            unique_rows=unique_rows,
+            unique_rows=len(catalog),
             elapsed_seconds=fetch_elapsed_seconds,
+            timeout_sec=timeout,
         )
         if not provenance["fetch_complete"]:
             raise gaia_query.GaiaWorkingCatalogFetchError(
@@ -4758,69 +4827,74 @@ def _prepare_auto_working_catalog(
                     "failure_type": "IncompleteFetchEvidence",
                 }
             )
-        catalog._bind_online_field_coverage(selected_frame_ids, provenance)
-        row.update(
-            {
-                "status": "DONE_WITH_WARNINGS" if provider_failures else "DONE",
-                "working_catalog_provenance": provenance,
-                "new_source_search_performed": True,
-                "coverage_complete": True,
-                "raw_cones": fetch_diagnostics["raw_cones"],
-                "unique_footprints": fetch_diagnostics["unique_footprints"],
-                "logical_queries": fetch_diagnostics["logical_queries"],
-                "physical_parts": fetch_diagnostics["physical_parts"],
-                "provider_attempts": fetch_diagnostics["provider_attempts"],
-                "provider_failures": fetch_diagnostics["provider_failures"],
-                "overflow_splits": fetch_diagnostics["overflow_splits"],
-                "rows_received": fetch_diagnostics["rows_received"],
-                "duplicate_rows": fetch_diagnostics["duplicate_rows"],
-                "providers_used": fetch_diagnostics["providers_used"],
-                "elapsed_seconds": fetch_elapsed_seconds,
-                "working_catalog_sources": unique_rows,
-                "partial_rows_discarded": fetch_diagnostics["partial_rows_discarded"],
-            }
-        )
-        return catalog, row
+        if _explicit_working_target_outside_requested_footprint(
+            gaia_query, catalog, target_source_id, cones
+        ):
+            # Membership in the covering superset must not authorize promotion of
+            # a target that the original padded footprint wouldn't have returned.
+            row["status"] = "FAILED_EXPLICIT_TARGET_OUTSIDE_REQUESTED_FOOTPRINT"
+        else:
+            catalog._bind_online_field_coverage(selected_frame_ids, provenance)
+            row["status"] = "DONE_WITH_WARNINGS" if provenance["provider_failures"] else "DONE"
+            keep_catalog = True
     except Exception as exc:  # noqa: BLE001 - acquisition failures are reported without response data.
-        if catalog is not None:
-            _close_working_catalog(catalog)
-        diagnostics = getattr(exc, "diagnostics", {})
+        diagnostics = getattr(exc, "diagnostics", diagnostics)
         diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+        if catalog is not None:
+            diagnostics = {**diagnostics, "partial_rows_discarded": True}
         row.update(
             {
                 "status": "FAILED",
-                "new_source_search_performed": bool(diagnostics.get("provider_attempts")),
-                "failure_type": str(diagnostics.get("failure_type") or type(exc).__name__),
-                "logical_queries": int(diagnostics.get("logical_queries") or 0),
-                "physical_parts": int(diagnostics.get("physical_parts") or 0),
-                "provider_attempts": int(diagnostics.get("provider_attempts") or 0),
-                "provider_failures": len(diagnostics.get("provider_failures") or []),
-                "overflow_splits": int(diagnostics.get("overflow_splits") or 0),
-                "rows_received": int(diagnostics.get("rows_received") or 0),
-                "providers_used": list(diagnostics.get("providers_used") or []),
-                "elapsed_seconds": fetch_elapsed_seconds,
-                "partial_rows_discarded": bool(
-                    diagnostics.get("partial_rows_discarded", False)
-                ),
+                "failure_type": safe_server_message(
+                    str(diagnostics.get("failure_type") or type(exc).__name__)
+                )[:240],
             }
         )
-        if fetch_elapsed_seconds is not None:
-            row["working_catalog_provenance"] = _auto_working_catalog_fetch_provenance(
-                gaia_query=gaia_query,
-                field_id=field_id,
-                frame_ids=selected_frame_ids,
-                cones=cones,
-                margin_arcmin=margin_arcmin,
-                mag_limit=mag_limit,
-                max_radius_deg=max_radius_deg,
-                maxrec=maxrec,
+        if request is not None:
+            provenance = _auto_working_catalog_fetch_provenance(
+                request=request,
                 diagnostics=diagnostics,
                 fetch_status="FAILED",
-                fetch_complete=False,
                 unique_rows=None,
                 elapsed_seconds=fetch_elapsed_seconds,
+                timeout_sec=timeout,
             )
-        return None, row
+    finally:
+        if catalog is not None and not keep_catalog:
+            _close_working_catalog(catalog)
+
+    if provenance is not None:
+        row["working_catalog_provenance"] = provenance
+        for key in (
+            "new_source_search_performed", "coverage_complete", "footprint_sha256",
+            "coverage_plan", "coverage_plan_sha256", "covering_cone_count",
+            "max_subdivision_depth", "max_physical_parts", "gaia_timeout_sec", "split_limit_reached",
+            "logical_queries", "physical_parts", "provider_attempts", "provider_failures",
+            "provider_failures_omitted", "provider_failure_details", "providers_used",
+            "overflow_splits", "statement_timeout_splits", "rows_received", "duplicate_rows",
+            "elapsed_seconds", "working_catalog_sources", "partial_rows_discarded",
+        ):
+            row[key] = provenance[key]
+    return (catalog if keep_catalog else None), row
+
+
+def _explicit_working_target_outside_requested_footprint(
+    gaia_query: Any,
+    catalog: Any,
+    target_source_id: str | None,
+    cones: list[tuple[float, float, float]],
+) -> bool:
+    if not isinstance(target_source_id, str):
+        return False
+    for index, source_id in enumerate(catalog.source_ids):
+        if source_id == target_source_id:
+            ra, dec = float(catalog.ra_deg[index]), float(catalog.dec_deg[index])
+            return not any(
+                gaia_query._working_sky_sep_arcsec(ra, dec, center_ra, center_dec)
+                <= radius * 3600.0 + 1e-8
+                for center_ra, center_dec, radius in cones
+            )
+    return False  # The runner retains its existing exact-ID absence check.
 
 
 class _OfflineWorkingCatalogReuseRejected(RuntimeError):
@@ -4862,6 +4936,11 @@ def _reuse_auto_working_catalog(
         "logical_queries": 0,
         "physical_parts": 0,
         "provider_attempts": 0,
+        "provider_failures": 0,
+        "provider_failures_omitted": 0,
+        "provider_failure_details": [],
+        "overflow_splits": 0,
+        "statement_timeout_splits": 0,
         "new_source_search_performed": False,
         "coverage_complete": False,
         "reuse_compatible": False,
@@ -5012,24 +5091,19 @@ def _load_offline_working_catalog_reuse(
         cones.append(cone)
 
     defaults = FieldPipelineConfig(catalog_name="gaia_dr3", calibration_prefix="offline-reuse")
-    expected_provenance = {
-        "provenance_version": 1,
-        "field_id": int(field_id),
-        "field_frame_count": len(selected_frame_ids),
-        "query_mode": "field_union",
-        "frame_scope_sha256": _working_catalog_frame_scope_sha256(selected_frame_ids),
-        "footprint_sha256": _working_catalog_footprint_sha256(gaia_query, cones),
-        "catalog_name": "gaia_dr3",
-        "gaia_release": gaia_query.GAIA_DR3_RELEASE,
-        "gaia_table": gaia_query.GAIA_DR3_TABLE,
-        "requested_columns_sha256": _working_catalog_hash_json(
-            list(gaia_query.GAIA_WORKING_CATALOG_COLUMNS)
-        ),
-        "margin_arcmin": margin_arcmin,
-        "magnitude_limit": mag_limit,
-        "max_radius_deg": max_radius_deg,
-        "maxrec": maxrec,
-    }
+    try:
+        expected_provenance = _auto_working_catalog_query_provenance(
+            gaia_query=gaia_query,
+            field_id=field_id,
+            frame_ids=selected_frame_ids,
+            cones=cones,
+            margin_arcmin=margin_arcmin,
+            mag_limit=mag_limit,
+            maxrec=maxrec,
+            max_radius_deg=max_radius_deg,
+        )
+    except ValueError:
+        raise _OfflineWorkingCatalogReuseRejected("CURRENT_COVERAGE_PLAN_UNAVAILABLE") from None
 
     pipeline_rows = session.execute(
         select(
@@ -5092,7 +5166,11 @@ def _load_offline_working_catalog_reuse(
         if candidate[2].get("fetch_status") == "SUCCEEDED_COMPLETE"
         and candidate[2].get("fetch_complete") is True
         and candidate[2].get("partial_rows_discarded") is False
-        and _complete_working_catalog_fetch_counts(candidate[2], candidate[2].get("unique_sources"))
+        and _complete_working_catalog_fetch_counts(
+            candidate[2],
+            candidate[2].get("unique_sources"),
+            covering_cone_count=len(expected_provenance["coverage_plan"]["covering_cones"]),
+        )
         and candidate[2]["unique_sources"]
         == _offline_nonnegative_int(candidate[2].get("working_catalog_sources"))
         and _offline_query_evidence_has_consistent_coverage(candidate[2])

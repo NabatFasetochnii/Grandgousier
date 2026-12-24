@@ -12,6 +12,7 @@ from pathlib import Path
 
 from grandgousier import __version__
 from grandgousier.astrometry.gaia_wcs_com import GAIA_WCS_COM_POLICY
+from grandgousier.catalogs.gaia_query import GAIA_WORKING_CATALOG_DEFAULT_MAXREC
 from grandgousier.db.init_db import init_db, reset_db
 from grandgousier.db.session import make_session_factory
 from grandgousier.logging_config import configure_logging
@@ -1789,8 +1790,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Gaia TAP G limit; default has no G filter, independent of working selection.",
     )
     p_process_path.add_argument(
-        "--auto-catalog-max-rows-per-frame", type=int, default=50000,
-        help="Gaia TAP MAXREC per query part (default 50000); not a working-set limit.",
+        "--auto-catalog-max-rows-per-frame",
+        type=int,
+        default=GAIA_WORKING_CATALOG_DEFAULT_MAXREC,
+        help="Gaia TAP MAXREC per query part (default %(default)s); not a working-set limit.",
     )
     p_process_path.add_argument(
         "--auto-catalog-query-mode", choices=("frame_union", "per_frame"), default="frame_union",

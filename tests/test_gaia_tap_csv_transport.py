@@ -536,9 +536,9 @@ def _spy_on_default_working_provider(monkeypatch, client):
     [
         ([(12.0, -3.0, 1.01)], 1.0, "individual Gaia cone exceeds"),
         (
-            [(0.0, 0.0, 0.25), (20.0, 0.0, 0.25)],
+            [(20.0 * i, 30.0, 0.25) for i in range(9)],
             5.0,
-            "aggregate Gaia field footprint exceeds",
+            "bounded cover plan",
         ),
         (
             [(0.0, 0.0, 0.1), (180.0, 0.0, 0.1)],
@@ -546,7 +546,7 @@ def _spy_on_default_working_provider(monkeypatch, client):
             "geometry is indeterminate",
         ),
     ],
-    ids=["oversized-individual", "disconnected-aggregate", "indeterminate-antipodal"],
+    ids=["oversized-individual", "unprovable-cover-plan", "indeterminate-antipodal"],
 )
 def test_fetch_rejects_unsafe_field_geometry_before_provider_creation(
     monkeypatch, cones, max_radius_deg, message
@@ -653,12 +653,12 @@ def test_http_async_tap_transport_submits_maxrec_and_reads_results_in_memory(mon
 
 
 @pytest.mark.parametrize("overflow_status", ["OVERFLOW", "MAXREC"])
-def test_async_overflow_or_maxrec_splits_to_disjoint_tiles_and_deduplicates(overflow_status):
+def test_async_overflow_or_maxrec_splits_to_disjoint_bands_and_deduplicates(overflow_status):
     client = _ScriptedAsyncTapClient(
         [_AsyncTapJob([], query_status=overflow_status, complete=False)]
         + [
             _AsyncTapJob([_working_row("7", 0.0, 0.0, 15.0)])
-            for _ in range(4)
+            for _ in range(2)
         ]
     )
     catalog, diagnostics = asyncio.run(
@@ -670,40 +670,25 @@ def test_async_overflow_or_maxrec_splits_to_disjoint_tiles_and_deduplicates(over
         )
     )
 
-    assert len(client.calls) == 5
+    assert len(client.calls) == 3
     assert diagnostics["logical_queries"] == 1
-    assert diagnostics["physical_parts"] == 5
+    assert diagnostics["physical_parts"] == 3
     assert diagnostics["overflow_splits"] == 1
     assert diagnostics["overflow_events"][0]["query_status"] == overflow_status
     assert catalog.source_ids.tolist() == ["7"]
-    assert diagnostics["rows_received"] == 4
-
-    tile_bounds = []
-    for call in client.calls[1:]:
-        ra = re.search(r"ra >= ([^ ]+) AND\s+ra (?:<|<=) ([^ ]+)", call["query"])
-        dec = re.search(r"dec >= ([^ ]+) AND\s+dec (?:<|<=) ([^ ]+)", call["query"])
-        assert ra is not None and dec is not None
-        tile_bounds.append(tuple(float(value) for value in (*ra.groups(), *dec.groups())))
-    assert len(set(tile_bounds)) == 4
-    assert {bounds[0:2] for bounds in tile_bounds} == {(0.0, 180.0), (180.0, 360.0)}
-    assert {bounds[2:4] for bounds in tile_bounds} == {(-90.0, 0.0), (0.0, 90.0)}
+    assert diagnostics["rows_received"] == 2
+    initial, lower, upper = [call["query"] for call in client.calls]
+    assert lower == initial + " AND dec < 0"
+    assert upper == initial + " AND dec >= 0"
 
 
 def test_spatial_subdivision_bounds_handle_ra_wrap_and_polar_cones():
-    root_children = gq._subdivide_sky_tile((0.0, 360.0, -90.0, 90.0))
-    wrap_tiles = [
-        tile
-        for tile in root_children
-        if gq._sky_tile_intersects_cones(tile, [(359.9, 0.0, 0.2)])
-    ]
-    polar_tiles = [
-        tile
-        for tile in root_children
-        if gq._sky_tile_intersects_cones(tile, [(10.0, 89.9, 0.3)])
-    ]
-
-    assert len(wrap_tiles) == 4
-    assert len(polar_tiles) == 2
+    wrap = gq._split_gaia_dec_band((359.9, 0.0, 0.2), (None, None))
+    pole = gq._split_gaia_dec_band((10.0, 89.9, 0.3), (None, None))
+    assert wrap == ((None, 0.0), (0.0, None))
+    assert pole is not None
+    assert pole[0][0] is pole[1][1] is None
+    assert pole[0][1] == pole[1][0] == pytest.approx(89.8)
 
 
 def test_provider_failure_does_not_trigger_spatial_subdivision_or_leak_error_text():

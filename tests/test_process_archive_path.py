@@ -1,5 +1,6 @@
 import inspect
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -592,7 +593,8 @@ def test_classify_science_status_distinguishes_empty_science_products():
 
 
 def _install_auto_field_harness(
-    monkeypatch, tmp_path, series_rows, frame_ids_by_series, *, indexed_frame_ids=None
+    monkeypatch, tmp_path, series_rows, frame_ids_by_series, *,
+    indexed_frame_ids=None, write_manifest=False,
 ):
     from grandgousier.catalogs import gaia_query
 
@@ -640,9 +642,10 @@ def _install_auto_field_harness(
         "_load_series_for_pipeline",
         lambda *_args, **_kwargs: [dict(row) for row in series_rows],
     )
-    monkeypatch.setattr(
-        auto_process_module, "_write_manifest_if_requested", lambda *_args, **_kwargs: None
-    )
+    if not write_manifest:
+        monkeypatch.setattr(
+            auto_process_module, "_write_manifest_if_requested", lambda *_args, **_kwargs: None
+        )
 
     def select_frames(_session, *, frame_ids, **kwargs):
         assert kwargs["only_wcs_ok"] is False
@@ -727,11 +730,24 @@ def _auto_series(series_id, field_id):
     }
 
 
-def _complete_fetch_counts(rows):
+def _complete_fetch_counts(
+    gaia_query, cones, rows, *, max_radius_deg=1.0, maxrec=None, **_options,
+):
+    coverage_plan = gaia_query.plan_gaia_working_catalog_coverage(
+        cones, max_radius_deg=max_radius_deg
+    )
+    parts = len(coverage_plan["covering_cones"])
     return {
+        "coverage_plan": coverage_plan,
+        "raw_cones": len(cones),
+        "unique_footprints": len(gaia_query._normalise_working_cones(cones)),
         "logical_queries": 1,
-        "physical_parts": 1,
-        "provider_attempts": 1,
+        "physical_parts": parts,
+        "provider_attempts": parts,
+        "maxrec": gaia_query.GAIA_WORKING_CATALOG_DEFAULT_MAXREC if maxrec is None else maxrec,
+        "max_physical_parts": 4096,
+        "max_subdivision_depth": 12,
+        "statement_timeout_splits": 0,
         "rows_received": rows,
         "coverage_complete": True,
         "partial_rows_discarded": False,
@@ -744,7 +760,7 @@ def _install_working_tap_responses(monkeypatch, gaia_query, *responses):
     def launch_for(name, response):
         def launch(query, *, maxrec, dump_to_file, output_format):
             calls.append((name, query, maxrec, dump_to_file, output_format))
-            return gaia_query._StaticTapJob(response)
+            return gaia_query._StaticTapJob(response(query) if callable(response) else response)
         return launch
 
     def forbid_network(*_args, **_kwargs):
@@ -811,7 +827,7 @@ def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
         ) is expect_neighbors_proven
         assert not proves(working_catalog, proof, field_id=10, selected_frame_ids=[102])
         assert not proves(working_catalog, proof, field_id=20, selected_frame_ids=[101])
-        for key in ("magnitude_limit", "footprint_sha256", "physical_parts"):
+        for key in ("magnitude_limit", "footprint_sha256", "coverage_plan", "physical_parts"):
             missing = {name: value for name, value in proof.items() if name != key}
             assert not proves(working_catalog, missing, field_id=10, selected_frame_ids=[101])
         assert not proves(
@@ -824,6 +840,9 @@ def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
         # with the same rows, because it was not the live acquisition.
         with gaia.GaiaWorkingCatalog(rows) as reconstructed:
             assert not proves(reconstructed, proof, field_id=10, selected_frame_ids=[101])
+            legacy = {**proof, "provenance_version": 1}
+            reconstructed._bind_online_field_coverage([101], legacy)
+            assert not proves(reconstructed, legacy, field_id=10, selected_frame_ids=[101])
         seen_configs.append(config)
         return _fake_pipeline_result()
 
@@ -835,7 +854,7 @@ def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
     assert result.processed_series_ids == [1]
     assert len(seen_configs) == 1
     [(_provider, query, maxrec, dump_to_file, output_format)] = calls
-    assert (maxrec, dump_to_file, output_format) == (50_000, False, "votable")
+    assert (maxrec, dump_to_file, output_format) == (200_000, False, "votable")
     assert "SELECT source_id, ra, dec, phot_g_mean_mag" in query
     assert "TOP" not in query.upper()
     assert "CONTAINS(POINT" in query
@@ -847,6 +866,35 @@ def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
     assert row["mag_limit"] == expected_g
     assert row["working_catalog_mag_limit"] == expected_working_g
     assert (row["logical_queries"], row["physical_parts"], row["provider_attempts"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("override", [None, 73])
+def test_process_archive_path_cli_uses_effective_tap_maxrec(monkeypatch, tmp_path, capsys, override):
+    from grandgousier import cli
+
+    _, gaia, *_ = _install_auto_field_harness(
+        monkeypatch, tmp_path, [_auto_series(1, 10)], {1: [101]}
+    )
+    rows = [{"source_id": "42", "ra": 0.01, "dec": 0, "phot_g_mean_mag": 15}]
+    calls = _install_working_tap_responses(
+        monkeypatch, gaia, ("fake_tap", gaia._TapResponse(rows, "votable", True, "OK"))
+    )
+    monkeypatch.setattr(cli, "make_session_factory", lambda *_: lambda: nullcontext(FakeSession()))
+    monkeypatch.setattr(
+        auto_process_module, "run_field_pipeline", lambda *_a, **_kw: _fake_pipeline_result()
+    )
+    argv = ["process-archive-path", "--path", str(tmp_path), "--execute", "--series-id", "1",
+            "--format", "json", "--auto-catalog-timeout-sec", "17"]
+    if override is not None:
+        argv.extend(["--auto-catalog-max-rows-per-frame", str(override)])
+    args = cli.build_parser().parse_args(argv)
+    assert args.func(args) == 0
+    (acquisition,) = json.loads(capsys.readouterr().out)["catalog_results"]
+    ((_, _, maxrec, _, _),) = calls
+    assert maxrec == acquisition["maxrec"] == (200_000 if override is None else override)
+    assert acquisition["working_catalog_provenance"]["maxrec"] == maxrec
+    assert acquisition["gaia_timeout_sec"] == 17.0
+    assert acquisition["covering_cone_count"] == 1
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -1133,7 +1181,7 @@ def test_mixed_new_and_resume_uses_exact_field_union_without_ready_or_other_fiel
 
     fetch_field_ids = []
 
-    async def fake_fetch(cones, **_kwargs):
+    async def fake_fetch(cones, **kwargs):
         cones = list(cones)
         fetch_field_ids.append(10)
         return gaia_query.GaiaWorkingCatalog(
@@ -1145,7 +1193,7 @@ def test_mixed_new_and_resume_uses_exact_field_union_without_ready_or_other_fiel
                     "phot_g_mean_mag": 15.0,
                 }
             ]
-        ), _complete_fetch_counts(1)
+        ), _complete_fetch_counts(gaia_query, cones, 1, **kwargs)
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
     pipeline_series_ids = []
@@ -1267,7 +1315,7 @@ def test_auto_gaia_field_union_uses_only_selected_frames_for_each_field(
     monkeypatch.setattr(gaia_query, "_select_frames", select_frames)
     fetched_frame_ids_by_field = []
 
-    async def fake_fetch(cones, **_kwargs):
+    async def fake_fetch(cones, **kwargs):
         cones = list(cones)
         fetched_frame_ids_by_field.append(
             [round(float(ra) * 10000) for ra, _dec, _radius in cones]
@@ -1281,7 +1329,7 @@ def test_auto_gaia_field_union_uses_only_selected_frames_for_each_field(
                     "phot_g_mean_mag": 15.0,
                 }
             ]
-        ), _complete_fetch_counts(1)
+        ), _complete_fetch_counts(gaia_query, cones, 1, **kwargs)
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
     monkeypatch.setattr(
@@ -1349,9 +1397,9 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
         catalogs[field_id] = catalog
         catalog_fields[id(catalog)] = field_id
         return catalog, {
-            **_complete_fetch_counts(len(rows)),
-            "physical_parts": 2 if field_id == 10 else 1,
-            "provider_attempts": 3 if field_id == 10 else 1,
+            **_complete_fetch_counts(gaia_query, cones, len(rows), **kwargs),
+            "physical_parts": 3 if field_id == 10 else 1,
+            "provider_attempts": 4 if field_id == 10 else 1,
             "provider_failures": (
                 [{"provider": "gaia_ari_async", "error": "TimeoutError: timeout"}]
                 if field_id == 10
@@ -1450,7 +1498,7 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
         assert config.fwhm_header_unit == "pix"
     assert [field_id for field_id, _cones, _kwargs in fetch_calls] == [10, 20]
     assert [call[2]["max_radius_deg"] for call in fetch_calls] == [1.0, 1.0]
-    assert [call[2]["maxrec"] for call in fetch_calls] == [50000, 50000]
+    assert [call[2]["maxrec"] for call in fetch_calls] == [200_000, 200_000]
     assert [call[1] for call in fetch_calls] == [
         [(0.0101, 0.0, 0.13333333333333333), (0.0202, 0.0, 0.13333333333333333)],
         [(0.0303, 0.0, 0.13333333333333333)],
@@ -1476,6 +1524,16 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
             gaia_query, fetch_calls[0][1]
         )
     )
+    assert first_provenance["coverage_plan"] == gaia_query.plan_gaia_working_catalog_coverage(
+        fetch_calls[0][1], max_radius_deg=1.0
+    )
+    assert first_provenance["coverage_plan_sha256"] == auto_process_module._working_catalog_hash_json(
+        first_provenance["coverage_plan"]
+    )
+    assert first_provenance["footprint_sha256"] != first_provenance["coverage_plan_sha256"]
+    assert (first_provenance["raw_cones"], first_provenance["unique_footprints"]) == (2, 2)
+    assert first_provenance["covering_cone_count"] == 1
+    assert result.catalog_results[0]["coverage_plan"] == first_provenance["coverage_plan"]
     assert first_provenance["gaia_release"] == "DR3"
     assert first_provenance["gaia_table"] == "gaiadr3.gaia_source"
     assert first_provenance["requested_columns"] == list(
@@ -1496,12 +1554,12 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
     assert first_provenance["magnitude_limit"] is None
     assert result.catalog_results[0]["working_catalog_mag_limit"] == 19.0
     assert first_provenance["max_radius_deg"] == 1.0
-    assert first_provenance["maxrec"] == 50000
+    assert first_provenance["maxrec"] == 200_000
     assert first_provenance["fetch_status"] == "SUCCEEDED_COMPLETE"
     assert first_provenance["fetch_complete"] is True
     assert first_provenance["logical_queries"] == 1
-    assert first_provenance["physical_parts"] == 2
-    assert first_provenance["provider_attempts"] == 3
+    assert first_provenance["physical_parts"] == 3
+    assert first_provenance["provider_attempts"] == 4
     assert first_provenance["provider_failures"] == 1
     assert first_provenance["overflow_splits"] == 1
     assert first_provenance["rows_received"] == 3
@@ -1590,13 +1648,13 @@ def test_auto_working_catalog_closes_after_pipeline_failure(monkeypatch, tmp_pat
     )
     created = []
 
-    async def fake_fetch(_cones, **_kwargs):
+    async def fake_fetch(cones, **kwargs):
         catalog = gaia_query.GaiaWorkingCatalog(
             [{"source_id": "42", "ra": 0.01, "dec": 0.0, "phot_g_mean_mag": 15.0}]
         )
         catalog_fields[id(catalog)] = 10
         created.append(catalog)
-        return catalog, _complete_fetch_counts(1)
+        return catalog, _complete_fetch_counts(gaia_query, cones, 1, **kwargs)
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
     session = _WorkingCatalogPersistenceSession()
@@ -1651,7 +1709,10 @@ def test_auto_working_catalog_closes_after_pipeline_failure(monkeypatch, tmp_pat
         _ = created[0].source_ids
 
 
-def test_auto_working_catalog_closes_when_fetch_result_processing_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize("plan_evidence", ["missing_diagnostics", "legacy", "different_split"])
+def test_auto_working_catalog_closes_when_fetch_result_processing_fails(
+    monkeypatch, tmp_path, plan_evidence,
+):
     series_rows = [_auto_series(1, 10)]
     source_path, gaia_query, _frame_queries, lifecycle, catalog_fields, _cone_calls = (
         _install_auto_field_harness(monkeypatch, tmp_path, series_rows, {1: [101]})
@@ -1661,8 +1722,15 @@ def test_auto_working_catalog_closes_when_fetch_result_processing_fails(monkeypa
     )
     catalog_fields[id(created)] = 10
 
-    async def malformed_fetch_result(_cones, **_kwargs):
-        return created, None
+    async def malformed_fetch_result(cones, **kwargs):
+        if plan_evidence == "missing_diagnostics":
+            return created, None
+        diagnostics = _complete_fetch_counts(gaia_query, cones, 1, **kwargs)
+        if plan_evidence == "legacy":
+            del diagnostics["coverage_plan"]
+        else:
+            diagnostics["coverage_plan"]["split_strategy"] = "legacy_all_sky"
+        return created, diagnostics
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", malformed_fetch_result)
     monkeypatch.setattr(
@@ -1676,7 +1744,11 @@ def test_auto_working_catalog_closes_when_fetch_result_processing_fails(monkeypa
     )
 
     assert result.status == "FAILED_PRECONDITION_CATALOG"
-    assert result.catalog_results[0]["status"] == "FAILED"
+    (row,) = result.catalog_results
+    assert row["status"] == "FAILED"
+    assert row["coverage_complete"] is False
+    assert row["partial_rows_discarded"] is True
+    assert row["coverage_plan"] is None
     assert lifecycle == [("clear", 10), ("close", 10)]
     with pytest.raises(RuntimeError, match="closed"):
         _ = created.source_ids
@@ -1690,9 +1762,9 @@ def test_auto_working_catalog_closes_on_catalog_precondition_early_return(monkey
     empty_catalog = gaia_query.GaiaWorkingCatalog()
     catalog_fields[id(empty_catalog)] = 10
 
-    async def empty_fetch(_cones, **_kwargs):
+    async def empty_fetch(cones, **kwargs):
         return empty_catalog, {
-            **_complete_fetch_counts(0),
+            **_complete_fetch_counts(gaia_query, cones, 0, **kwargs),
             "provider_failures": [],
             "overflow_splits": 0,
         }
@@ -1714,34 +1786,173 @@ def test_auto_working_catalog_closes_on_catalog_precondition_early_return(monkey
         _ = empty_catalog.source_ids
 
 
-def test_auto_working_catalog_fetch_failure_stops_without_pipeline(monkeypatch, tmp_path):
+@pytest.mark.parametrize("final_part_complete", [False, True])
+def test_statement_timeout_details_survive_archive_and_manifest(
+    monkeypatch, tmp_path, final_part_complete,
+):
+    from grandgousier.catalogs import gaia_uws
+
     series_rows = [_auto_series(1, 10)]
     source_path, gaia_query, _frame_queries, _lifecycle, _catalog_fields, _cone_calls = (
-        _install_auto_field_harness(monkeypatch, tmp_path, series_rows, {1: [101]})
-    )
-    fetch_calls = []
-
-    async def failed_fetch(*_args, **_kwargs):
-        fetch_calls.append("called")
-        raise gaia_query.GaiaWorkingCatalogFetchError(
-            {"logical_queries": 1, "partial_rows_discarded": True, "failure_type": "ProviderError"}
+        _install_auto_field_harness(
+            monkeypatch, tmp_path, series_rows, {1: [101]}, write_manifest=True
         )
-
-    monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", failed_fetch)
-    monkeypatch.setattr(
-        auto_process_module,
-        "run_field_pipeline",
-        lambda *_args, **_kwargs: pytest.fail("pipeline must not run after fetch failure"),
     )
+    summary, duration = gaia_uws.parse_job_description(
+        b'<uws:job xmlns:uws="urn:test"><uws:executionduration>30</uws:executionduration>'
+        b'<uws:errorSummary code="57014"><uws:message>Query cancelled</uws:message>'
+        b'</uws:errorSummary></uws:job>'
+    )
+    detail = gaia_uws.parse_error_document(
+        b"canceling statement due to statement timeout; elapsed >= limit; "
+        b"https://invalid.test/tap/async/private-job/error token=synthetic-private-value; "
+        b"SELECT ra, dec FROM private_geometry"
+    )
+    timeout = gaia_uws.TapJobError.terminal("ERROR", 200, summary, detail, duration)
+    partial_id = "9007199254740993"
+    replies = iter([
+        timeout,
+        gaia_query._TapResponse(
+            [{"source_id": partial_id, "ra": 0.0101, "dec": -0.01, "phot_g_mean_mag": 15.0}],
+            "votable", True, "OK",
+        ),
+        gaia_query._TapResponse([], "votable", True, "OK") if final_part_complete else
+        gaia_uws.TapJobError(stage="result", http_status=503, category="http_error"),
+    ])
+
+    def tap_reply(_query):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    calls = _install_working_tap_responses(monkeypatch, gaia_query, ("fake_aip", tap_reply))
+    promoted = []
+
+    def pipeline(_session, _config, *, working_catalog, **_kwargs):
+        assert final_part_complete, "a partial fetch reached the pipeline"
+        promoted.extend(working_catalog.source_ids.tolist())
+        return _fake_pipeline_result()
+
+    monkeypatch.setattr(auto_process_module, "run_field_pipeline", pipeline)
+    manifest = tmp_path / "archive.json"
     result = process_archive_path(
         FakeSession(), root=tmp_path, exact_paths=[source_path], series_ids=[1],
-        execute=True, make_light_curve_summary=False,
+        execute=True, make_light_curve_summary=False, allow_empty_catalog=True,
+        manifest_out=manifest,
     )
 
-    assert fetch_calls == ["called"]
-    assert result.status == "FAILED_PRECONDITION_CATALOG"
-    assert result.catalog_results[0]["failure_type"] == "ProviderError"
-    assert result.catalog_results[0]["partial_rows_discarded"] is True
+    assert len(calls) == 3
+    _, first_adql, *_ = calls[0]
+    assert first_adql.count("CONTAINS(") == 1
+    assert "dec < " in calls[1][1] and "dec >= " in calls[2][1]
+    (row,) = result.catalog_results
+    provenance = row["working_catalog_provenance"]
+    expected_failure_count = 1 if final_part_complete else 2
+    assert row["provider_failures"] == provenance["provider_failures"] == expected_failure_count
+    assert row["statement_timeout_splits"] == provenance["statement_timeout_splits"] == 1
+    assert row["max_physical_parts"] == provenance["max_physical_parts"] == 4096
+    assert row["max_subdivision_depth"] == provenance["max_subdivision_depth"] == 12
+    assert row["coverage_plan"] == provenance["coverage_plan"]
+    assert (row["logical_queries"], row["physical_parts"], row["provider_attempts"]) == (1, 3, 3)
+    assert row["rows_received"] == 1
+    assert row["coverage_complete"] is provenance["fetch_complete"] is final_part_complete
+    assert row["partial_rows_discarded"] is (not final_part_complete)
+    details = row["provider_failure_details"]
+    assert details == provenance["provider_failure_details"]
+    assert {key: details[0][key] for key in (
+        "provider", "category", "stage", "phase", "http_status", "server_error_code",
+        "executionduration",
+    )} == {
+        "provider": "fake_aip", "category": "statement_timeout", "stage": "phase",
+        "phase": "ERROR", "http_status": 200, "server_error_code": "57014",
+        "executionduration": 30,
+    }
+    assert details[0]["server_message"].startswith(
+        "canceling statement due to statement timeout; elapsed >= limit"
+    )
+    if final_part_complete:
+        assert promoted == [partial_id]
+        assert result.status == "DONE_WITH_WARNINGS"
+    else:
+        assert promoted == []
+        assert result.status == "FAILED_PRECONDITION_CATALOG"
+        assert result.pipeline_results == []
+        assert result.light_curve_summaries == []
+        assert provenance["unique_sources"] is None
+        assert details[1]["category"] == "http_error"
+        assert details[1]["http_status"] == 503
+    manifest_text = manifest.read_text(encoding="utf-8")
+    assert json.loads(manifest_text) == result.to_dict()
+    assert not any(value in manifest_text for value in (
+        "invalid.test", "private-job", "synthetic-private-value", "private_geometry", partial_id,
+    ))
+
+
+def test_archive_provider_failure_details_are_bounded_and_allowlisted():
+    sample = {
+        "provider": "test", "category": "server_error", "http_status": 400,
+        "executionduration": "30", "server_message": "short error " + "z" * 250,
+        "job_url": "garbage", "raw_body": ["provider data"],
+    }
+    total, omitted, details = auto_process_module._working_catalog_provider_failures(
+        {"provider_failures": [sample] * 101, "provider_failures_omitted": 2}
+    )
+    assert (total, omitted, len(details)) == (103, 3, 100)
+    assert details[0] == {
+        "provider": "test", "category": "server_error", "http_status": 400,
+        "server_message": sample["server_message"][:240],
+    }
+
+
+@pytest.mark.parametrize("extra_coverage_only", [False, True])
+def test_auto_gaia_explicit_target_requires_original_footprint(
+    monkeypatch, tmp_path, extra_coverage_only,
+):
+    from grandgousier.pipeline import runner
+
+    source_path, gaia, _, lifecycle, *_ = _install_auto_field_harness(
+        monkeypatch, tmp_path, [_auto_series(1, 10), _auto_series(2, 10)], {1: [101], 2: [202]}
+    )
+    cones = [(9.95, 0.0, 0.1), (10.05, 0.0, 0.1)]
+    monkeypatch.setattr(
+        gaia, "_frame_cone", lambda path, **_: cones[0 if path.stem.endswith("101") else 1],
+    )
+    target = "9007199254740999"
+    # Dec=0.12 at RA=10 is inside the cover but outside both original cones.
+    rows = [{"source_id": target, "ra": 10.0, "dec": 0.12 if extra_coverage_only else 0.0,
+             "phot_g_mean_mag": None}]
+    calls = _install_working_tap_responses(
+        monkeypatch, gaia, ("fake_tap", gaia._TapResponse(rows, "votable", True, "OK"))
+    )
+    visited = []
+
+    def pipeline(_session, config, *, working_catalog, **_kwargs):
+        runner._validate_working_catalog_request(config, working_catalog)
+        visited.append(config.target_source_id)
+        return _fake_pipeline_result()
+
+    monkeypatch.setattr(auto_process_module, "run_field_pipeline", pipeline)
+    result = process_archive_path(
+        FakeSession(), root=tmp_path, exact_paths=[source_path], series_ids=[1, 2],
+        execute=True, make_light_curve_summary=False, target_source_id=target,
+        allow_empty_catalog=True,
+    )
+    ((_, adql, *_),) = calls
+    assert adql.count("CONTAINS(") == 1
+    (acquisition,) = result.catalog_results
+    assert acquisition["coverage_complete"] is True  # The fetch itself completed.
+    assert acquisition["footprint_sha256"] == auto_process_module._working_catalog_footprint_sha256(
+        gaia, cones
+    )
+    assert lifecycle == [("clear", None), ("close", None)]
+    if extra_coverage_only:
+        assert acquisition["status"] == "FAILED_EXPLICIT_TARGET_OUTSIDE_REQUESTED_FOOTPRINT"
+        assert result.status == "FAILED_PRECONDITION_CATALOG"
+        assert result.pipeline_results == visited == []
+    else:
+        assert acquisition["status"] == "DONE"
+        assert visited == [target, target]
 
 
 def test_transient_gaia_reference_callback_waits_for_selected_persisted_identities(monkeypatch, tmp_path):
@@ -1799,13 +2010,13 @@ def test_transient_gaia_reference_callback_waits_for_selected_persisted_identiti
         ),
     )
 
-    async def fake_fetch(cones, **_kwargs):
+    async def fake_fetch(cones, **kwargs):
         catalog = gaia_query.GaiaWorkingCatalog(
             [{"source_id": "77", "ra": cones[0][0], "dec": 0.0, "phot_g_mean_mag": 15.0}]
         )
         catalog_fields[id(catalog)] = 10
         return catalog, {
-            **_complete_fetch_counts(1),
+            **_complete_fetch_counts(gaia_query, cones, 1, **kwargs),
             "provider_failures": [],
             "overflow_splits": 0,
         }
@@ -1999,7 +2210,7 @@ def test_working_catalog_provenance_keeps_legacy_cone_count_as_unique_footprints
     from grandgousier.catalogs import gaia_query
 
     duplicate_cones = [(10.0, 20.0, 0.5), (10.0, 20.0, 0.5)]
-    provenance = auto_process_module._auto_working_catalog_fetch_provenance(
+    request = auto_process_module._auto_working_catalog_query_provenance(
         gaia_query=gaia_query,
         field_id=7,
         frame_ids=[101, 202],
@@ -2007,21 +2218,22 @@ def test_working_catalog_provenance_keeps_legacy_cone_count_as_unique_footprints
         margin_arcmin=2.0,
         mag_limit=19.0,
         max_radius_deg=1.0,
-        maxrec=50000,
-        diagnostics={
-            "raw_cones": 2,
-            "unique_footprints": 1,
-            "logical_queries": 1,
-        },
+        maxrec=200_000,
+    )
+    provenance = auto_process_module._auto_working_catalog_fetch_provenance(
+        request=request,
+        diagnostics=_complete_fetch_counts(gaia_query, duplicate_cones, 0),
         fetch_status="SUCCEEDED_COMPLETE",
-        fetch_complete=True,
         unique_rows=0,
         elapsed_seconds=0.1,
+        timeout_sec=120.0,
     )
 
     assert provenance["raw_cones"] == 2
     assert provenance["unique_footprints"] == 1
     assert provenance["cone_count"] == 1
+    assert provenance["covering_cone_count"] == 1
+    assert provenance["coverage_complete"] is True
 
 
 def test_explicit_catalog_path_does_not_fetch_or_pass_working_catalog(monkeypatch, tmp_path):
@@ -2458,15 +2670,27 @@ class _OfflineEvidenceSession(FakeSession):
         elif "FROM detection_run_frames" in sql:
             rows = self.evidence["detection_run_frames"]
         elif "FROM detection_catalog_matches" in sql:
-            rows = self.evidence["detection_catalog_matches"]
+            frame_ids = set(statement.compile().params["detection_run_frame_id_1"])
+            rows = [
+                row for row in self.evidence["detection_catalog_matches"]
+                if row["detection_run_frame_id"] in frame_ids
+            ]
         elif "FROM catalog_sources" in sql:
             rows = (
                 self.evidence["target_catalog_sources"]
                 if "catalog_sources.source_id =" in sql
-                else self.evidence["matched_catalog_sources"]
+                else [
+                    row for row in self.evidence["matched_catalog_sources"]
+                    if row["catalog_source_id"] in statement.compile().params["catalog_source_id_1"]
+                ]
             )
         elif "FROM frame_catalog_links" in sql:
-            rows = self.evidence["frame_catalog_links"]
+            params = statement.compile().params
+            rows = [
+                row for row in self.evidence["frame_catalog_links"]
+                if row["catalog_source_id"] in params["catalog_source_id_1"]
+                and row["frame_id"] in params["frame_id_1"]
+            ]
         else:
             raise AssertionError(f"unexpected offline reuse query: {sql}")
         return _OfflineEvidenceResult(rows)
@@ -2490,34 +2714,18 @@ def _offline_reuse_evidence(monkeypatch, tmp_path, **overrides):
         )
     )
     cone = (0.0101, 0.0, 0.1 + 2.0 / 60.0)
-    provenance = {
-        **_complete_fetch_counts(1),
-        "provenance_version": 1,
-        "field_id": 10,
-        "field_frame_count": 1,
-        "query_mode": "field_union",
-        "frame_scope_sha256": auto_process_module._working_catalog_frame_scope_sha256(
-            [101]
-        ),
-        "footprint_sha256": auto_process_module._working_catalog_footprint_sha256(
-            gaia_query, [cone]
-        ),
-        "catalog_name": "gaia_dr3",
-        "gaia_release": gaia_query.GAIA_DR3_RELEASE,
-        "gaia_table": gaia_query.GAIA_DR3_TABLE,
-        "requested_columns_sha256": auto_process_module._working_catalog_hash_json(
-            list(gaia_query.GAIA_WORKING_CATALOG_COLUMNS)
-        ),
-        "margin_arcmin": 2.0,
-        "magnitude_limit": None,
-        "max_radius_deg": 1.0,
-        "maxrec": 50000,
-        "fetch_status": "SUCCEEDED_COMPLETE",
-        "fetch_complete": True,
-        "new_source_search_performed": True,
-        "unique_sources": 1,
-        "working_catalog_sources": 1,
-    }
+    request = auto_process_module._auto_working_catalog_query_provenance(
+        gaia_query=gaia_query, field_id=10, frame_ids=[101], cones=[cone], margin_arcmin=2.0,
+        mag_limit=None, max_radius_deg=1.0, maxrec=gaia_query.GAIA_WORKING_CATALOG_DEFAULT_MAXREC,
+    )
+    provenance = auto_process_module._auto_working_catalog_fetch_provenance(
+        request=request,
+        diagnostics=_complete_fetch_counts(gaia_query, [cone], 1),
+        fetch_status="SUCCEEDED_COMPLETE",
+        unique_rows=1,
+        elapsed_seconds=0.1,
+        timeout_sec=120.0,
+    )
     provenance.update(overrides.get("provenance", {}))
     for key in overrides.get("omit_provenance", ()):
         del provenance[key]
@@ -2962,9 +3170,36 @@ def test_second_offline_gaia_reuse_accepts_matching_online_and_offline_history(
     reused_provenance = result.catalog_results[0]["working_catalog_provenance"]
     assert reused_provenance["frame_scope_sha256"] == online_provenance["frame_scope_sha256"]
     assert reused_provenance["footprint_sha256"] == online_provenance["footprint_sha256"]
+    assert reused_provenance["coverage_plan_sha256"] == online_provenance["coverage_plan_sha256"]
     assert reused_provenance["fetch_status"] == online_provenance["fetch_status"]
     assert reused_provenance["fetch_complete"] is online_provenance["fetch_complete"]
     assert result.catalog_results[0]["reused_pipeline_count"] == 1
+
+
+@pytest.mark.parametrize("add_current_evidence", [False, True])
+def test_offline_gaia_reuse_rejects_legacy_coverage_without_upgrading_it(
+    monkeypatch, tmp_path, add_current_evidence,
+):
+    legacy = {"provenance_version": 1, "coverage_plan": None, "coverage_plan_sha256": None}
+    if add_current_evidence:
+        # A conflicting identity from legacy geometry must not contaminate the
+        # otherwise compatible current evidence.
+        evidence = {"prior_offline_runs": [{
+            "provenance_changes": legacy, "catalog_source_id": 503, "source_id": "99",
+        }]}
+    else:
+        evidence = {"provenance": legacy}
+    result, observed, _ = _run_offline_reuse(monkeypatch, tmp_path, evidence_overrides=evidence)
+    (row,) = result.catalog_results
+    assert row["new_source_search_performed"] is row["coverage_complete"] is False
+    if add_current_evidence:
+        assert result.processed_series_ids == [1]
+        assert observed[0]["source_ids"] == ["77"]
+        assert row["working_catalog_provenance"]["provenance_version"] == 2
+    else:
+        assert result.status == "FAILED_PRECONDITION_CATALOG"
+        assert row["refusal_reason"] == "QUERY_PROVENANCE_MISMATCH"
+        assert observed == []
 
 
 @pytest.mark.parametrize(
@@ -3040,6 +3275,9 @@ def test_offline_gaia_reuse_refuses_incompatible_matcher_configuration(
     [
         ({"omit_provenance": ["magnitude_limit"]}, "QUERY_PROVENANCE_MISMATCH"),
         ({"provenance": {"magnitude_limit": 19.0}}, "QUERY_PROVENANCE_MISMATCH"),
+        ({"provenance": {"coverage_plan": {"split_strategy": "legacy_all_sky"}}},
+         "QUERY_PROVENANCE_MISMATCH"),
+        ({"provenance": {"coverage_plan_sha256": "f" * 64}}, "QUERY_PROVENANCE_MISMATCH"),
         ({"omit_provenance": ["unique_sources", "working_catalog_sources"]},
          "FETCH_PROVENANCE_INCOMPLETE"),
         ({"provenance": {"coverage_complete": False}}, "FETCH_PROVENANCE_INCOMPLETE"),

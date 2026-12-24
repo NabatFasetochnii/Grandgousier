@@ -10,11 +10,11 @@ import re
 import time
 import warnings
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Self
-from urllib.parse import urljoin
+from typing import Any, Literal, Self
+from urllib.parse import urljoin, urlsplit
 
 import numpy as np
 import requests
@@ -28,13 +28,27 @@ from sqlalchemy.orm import Session, selectinload
 from tqdm import tqdm
 
 from grandgousier.catalogs.frame_match import match_catalog_to_frames
+from grandgousier.catalogs.gaia_uws import (
+    MAX_DIAGNOSTIC_BYTES,
+    TERMINAL_ERROR_PHASES,
+    TapJobError,
+    parse_error_document,
+    parse_job_description,
+    safe_server_message,
+)
 from grandgousier.catalogs.import_catalog import make_catalog_source_uid
 from grandgousier.db.models import CatalogSource, Frame, ObjectCatalogLink
-
 
 GAIA_DR3_RELEASE = "DR3"
 GAIA_DR3_TABLE = "gaiadr3.gaia_source"
 GAIA_WORKING_CATALOG_COLUMNS = ("source_id", "ra", "dec", "phot_g_mean_mag")
+GAIA_WORKING_CATALOG_DEFAULT_MAXREC = 200_000
+
+_GAIA_MAX_COVER_GROUPS = 8
+# Margin for spherical arithmetic on binary64 angles (0.36 microarcsec).
+_GAIA_ANGLE_GUARD_DEG = 1e-10
+_GaiaCone = tuple[float, float, float]
+_GaiaDecBand = tuple[float | None, float | None]
 
 
 @dataclass
@@ -706,65 +720,100 @@ class _HttpAsyncTapClient:
             "Accept": "application/x-votable+xml, text/xml;q=0.9, */*;q=0.1",
             "User-Agent": "Grandgousier/0.7",
         }
-        response = requests.post(
+        response = self._request(
+            requests.post,
             self.async_url,
+            stage="submission",
             data=payload,
             headers=headers,
-            timeout=self.timeout,
             allow_redirects=False,
         )
-        status_code = getattr(response, "status_code", None)
+        status_code = self._check_status(response, expected=303, stage="submission")
         response_headers = getattr(response, "headers", {})
         location = response_headers.get("Location") or response_headers.get("location")
-        if status_code != 303 or not location:
-            if status_code is not None and status_code >= 400:
-                raise RuntimeError(f"TAP async submission failed (HTTP status {status_code})")
-            raise RuntimeError("TAP async submission did not return a UWS job location")
+        try:
+            job = urlsplit(urljoin(f"{self.async_url}/", str(location or "")))
+        except ValueError:
+            raise TapJobError(stage="submission", http_status=status_code) from None
+        job_path = job.path.rstrip("/")
+        if not location or job.scheme not in {"http", "https"} or not job.netloc or not job_path:
+            raise TapJobError(stage="submission", http_status=status_code)
 
-        job_url = urljoin(f"{self.async_url}/", str(location))
-        phase_url = f"{job_url.rstrip('/')}/phase"
+        def resource(suffix: str = "") -> str:
+            path = f"{job_path}{suffix}" if suffix else job.path
+            return job._replace(path=path, fragment="").geturl()
+
+        phase_url = resource("/phase")
         deadline = time.monotonic() + self.max_wait_sec
+        phase = None
         while True:
-            phase_response = requests.get(
+            phase_response = self._request(
+                requests.get,
                 phase_url,
+                stage="phase",
+                phase=phase,
                 headers=headers,
-                timeout=self.timeout,
             )
-            phase_status = getattr(phase_response, "status_code", None)
-            if phase_status != 200:
-                if phase_status is not None and phase_status >= 400:
-                    raise RuntimeError(f"TAP async phase request failed (HTTP status {phase_status})")
-                raise RuntimeError("TAP async phase response was invalid")
-            phase = _tap_response_text(phase_response).strip().upper()
+            phase_status = self._check_status(
+                phase_response, expected=200, stage="phase", phase=phase
+            )
+            try:
+                observed = _tap_response_text(phase_response).strip().upper()
+            except RuntimeError:
+                raise TapJobError(stage="phase", phase=phase, http_status=phase_status) from None
+            if observed not in TERMINAL_ERROR_PHASES | {
+                "COMPLETED", "PENDING", "QUEUED", "EXECUTING", "SUSPENDED",
+            }:
+                raise TapJobError(stage="phase", phase=phase, http_status=phase_status)
+            phase = observed
             if phase == "COMPLETED":
                 break
-            if phase in {"ERROR", "ABORTED", "UNKNOWN"}:
-                raise RuntimeError("TAP async job did not complete successfully")
-            if phase not in {"PENDING", "QUEUED", "EXECUTING", "SUSPENDED"}:
-                raise RuntimeError("TAP async job returned an unsupported phase")
+            if phase in TERMINAL_ERROR_PHASES:
+                summary, duration = parse_job_description(
+                    self._diagnostic_body(resource(), headers), job_path=job_path
+                )
+                detail = parse_error_document(
+                    self._diagnostic_body(resource("/error"), headers), job_path=job_path
+                )
+                raise TapJobError.terminal(phase, phase_status, summary, detail, duration)
             if time.monotonic() >= deadline:
-                raise TimeoutError("TAP async job exceeded its bounded wait time")
+                raise TapJobError(
+                    stage="wait", category="wait_budget", phase=phase, http_status=phase_status
+                )
             time.sleep(0.25)
 
-        result_response = requests.get(
-            f"{job_url.rstrip('/')}/results/result",
+        result_response = self._request(
+            requests.get,
+            resource("/results/result"),
+            stage="result",
+            phase=phase,
             headers=headers,
-            timeout=self.timeout,
         )
-        result_status = getattr(result_response, "status_code", None)
-        if result_status != 200:
-            if result_status is not None and result_status >= 400:
-                raise RuntimeError(f"TAP async result request failed (HTTP status {result_status})")
-            raise RuntimeError("TAP async result response was invalid")
+        result_status = self._check_status(
+            result_response, expected=200, stage="result", phase=phase
+        )
         body = getattr(result_response, "content", b"") or b""
-        if isinstance(body, str):
-            body = body.encode(getattr(result_response, "encoding", None) or "utf-8")
-        result_headers = getattr(result_response, "headers", {})
-        parsed = _parse_tap_response(
-            body,
-            content_type=result_headers.get("Content-Type") or "",
-            encoding=getattr(result_response, "encoding", None) or "utf-8-sig",
-        )
+        try:
+            if isinstance(body, str):
+                body = body.encode(getattr(result_response, "encoding", None) or "utf-8")
+            result_headers = getattr(result_response, "headers", {})
+            parsed = _parse_tap_response(
+                body,
+                content_type=result_headers.get("Content-Type") or "",
+                encoding=getattr(result_response, "encoding", None) or "utf-8-sig",
+            )
+        except _TapQueryStatusError:
+            raise TapJobError(
+                stage="result",
+                category="server_error",
+                phase=phase,
+                http_status=result_status,
+                server_detail=parse_error_document(body, job_path=job_path),
+            ) from None
+        except (RuntimeError, LookupError, ValueError):
+            raise TapJobError(
+                stage="result", category="response_error", phase=phase, http_status=result_status,
+            ) from None
         if parsed.format == "csv" and len(parsed.rows) >= int(maxrec):
             parsed = _TapResponse(
                 rows=parsed.rows,
@@ -773,6 +822,47 @@ class _HttpAsyncTapClient:
                 query_status="MAXREC_REACHED",
             )
         return _StaticTapJob(parsed)
+
+    def _request(self, method, url: str, *, stage: str, phase: str | None = None, **kwargs):
+        try:
+            return method(url, timeout=self.timeout, **kwargs)
+        except (requests.exceptions.RequestException, ConnectionError, TimeoutError) as exc:
+            category, status = _tap_transport_failure(exc) or ("transport_error", None)
+            raise TapJobError(
+                stage=stage, category=category, phase=phase, http_status=status
+            ) from None
+
+    @staticmethod
+    def _check_status(response: Any, *, expected: int, stage: str, phase: str | None = None) -> int:
+        status = _tap_http_status(response)
+        if status != expected:
+            raise TapJobError(
+                stage=stage,
+                category="http_error" if status is not None and status >= 400 else "protocol_error",
+                phase=phase,
+                http_status=status,
+            )
+        return expected
+
+    def _diagnostic_body(self, url: str, headers: dict[str, str]) -> bytes:
+        # The original phase failure wins over any HTTP, transport or parse
+        # problem here. Diagnostics never follow redirects or follow XML links.
+        timeout = 3.0 if self.timeout is None else min(3.0, self.timeout)
+        deadline = time.monotonic() + timeout
+        try:
+            with requests.get(
+                url, headers=headers, timeout=timeout, stream=True, allow_redirects=False,
+            ) as response:
+                if _tap_http_status(response) != 200:
+                    return b""
+                body = bytearray()
+                for chunk in response.iter_content(chunk_size=2048):
+                    if time.monotonic() >= deadline or len(body) + len(chunk) > MAX_DIAGNOSTIC_BYTES:
+                        return b""
+                    body.extend(chunk)
+                return bytes(body)
+        except Exception:  # noqa: BLE001 - diagnostic failures must not replace the job failure.
+            return b""
 
 
 def _tap_response_text(response: Any) -> str:
@@ -1107,13 +1197,21 @@ class GaiaWorkingCatalogFetchError(RuntimeError):
         super().__init__("Gaia working-catalog fetch failed; no partial catalog returned")
 
 
+def plan_gaia_working_catalog_coverage(
+    cones: Iterable[tuple[float, float, float]], *, max_radius_deg: float
+) -> dict[str, Any]:
+    """Return the JSON-safe, bounded TAP cover for the supplied padded footprints."""
+    radius_limit = _gaia_working_radius_limit(max_radius_deg)
+    return _plan_gaia_working_coverage(_normalise_working_cones(cones), radius_limit)
+
+
 async def fetch_gaia_working_catalog(
-    cones: Iterable[tuple[float, float, float]],
+    cones: Iterable[_GaiaCone],
     *,
     max_radius_deg: float,
     providers: Sequence[_GaiaTapProvider] | None = None,
     mag_limit: float | None = None,
-    maxrec: int = 200_000,
+    maxrec: int = GAIA_WORKING_CATALOG_DEFAULT_MAXREC,
     max_subdivision_depth: int = 12,
     max_physical_parts: int = 4096,
     gaia_timeout_sec: float = 120.0,
@@ -1121,15 +1219,14 @@ async def fetch_gaia_working_catalog(
 ) -> tuple[GaiaWorkingCatalog, dict[str, Any]]:
     """Fetch an in-memory Gaia catalog for selected spherical footprints.
 
-    ``cones`` contains already-selected ``(ra_deg, dec_deg, radius_deg)`` footprints;
+    ``cones`` contains already-selected ``(ra_deg, dec_deg, radius_deg)`` footprints.
     With ``mag_limit=None`` the acquisition has no G predicate, so faint neighbors
     and sources with missing G can be used without making them photometry targets.
-    ``max_radius_deg`` is a required finite positive bound for each cone and for a
-    conservative spherical cap enclosing the complete selected field;
-    no frame selection, database session, persistence, or filesystem output is used.
-    One logical field query is issued first through async TAP.  An explicit TAP
-    OVERFLOW/MAXREC response triggers deterministic, half-open RA/Dec tiling of the
-    whole requested cone union.  Parts are queried sequentially and never overlap.
+    No frame selection, database session, persistence, or filesystem output is used.
+    One logical field query uses one enclosing spherical cap when possible, or a
+    bounded group of caps within ``max_radius_deg``. Each cap is fetched sequentially.
+    OVERFLOW/MAXREC or a confirmed server statement timeout splits that cap into
+    disjoint declination bands. Overlapping cover groups are deduplicated by source_id.
 
     The default MAXREC is intentionally high (200,000) and remains configurable.
     Diagnostics count one logical field query separately from physical spatial
@@ -1140,46 +1237,13 @@ async def fetch_gaia_working_catalog(
     status-less CSV rows without reporting those rows as complete coverage.
     """
 
-    if isinstance(max_radius_deg, (bool, np.bool_)):
-        raise TypeError("max_radius_deg must be finite and positive")
-    try:
-        max_radius_deg = float(max_radius_deg)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("max_radius_deg must be finite and positive") from None
-    if not math.isfinite(max_radius_deg) or max_radius_deg <= 0.0:
-        raise ValueError("max_radius_deg must be finite and positive")
-
+    radius_limit = _gaia_working_radius_limit(max_radius_deg)
     try:
         raw_cones = list(cones)
     except TypeError:
         raise ValueError("cones must be an iterable of (ra_deg, dec_deg, radius_deg)") from None
     selected_cones = _normalise_working_cones(raw_cones)
-    if not selected_cones:
-        raise ValueError("at least one selected Gaia cone is required")
-    if any(radius > max_radius_deg for _ra, _dec, radius in selected_cones):
-        raise ValueError("an individual Gaia cone exceeds max_radius_deg")
-    try:
-        center_ra, center_dec, aggregate_radius = _combine_cones(selected_cones)
-        center_is_finite = math.isfinite(center_ra) and math.isfinite(center_dec)
-        aggregate_is_finite = math.isfinite(aggregate_radius)
-        if len(selected_cones) > 1:
-            centers = _unit_sky_vectors(
-                np.asarray([ra for ra, _dec, _radius in selected_cones], dtype=np.float64),
-                np.asarray([dec for _ra, dec, _radius in selected_cones], dtype=np.float64),
-            )
-            centroid_norm = float(np.linalg.norm(centers.mean(axis=0)))
-            centroid_is_determinate = (
-                math.isfinite(centroid_norm)
-                and centroid_norm > 32.0 * np.finfo(np.float64).eps
-            )
-        else:
-            centroid_is_determinate = True
-    except Exception:  # noqa: BLE001 - unsafe footprint geometry must fail closed.
-        raise ValueError("aggregate Gaia field footprint geometry is indeterminate") from None
-    if not center_is_finite or not aggregate_is_finite or not centroid_is_determinate:
-        raise ValueError("aggregate Gaia field footprint geometry is indeterminate")
-    if aggregate_radius > max_radius_deg:
-        raise ValueError("aggregate Gaia field footprint exceeds max_radius_deg")
+    coverage_plan = _plan_gaia_working_coverage(selected_cones, radius_limit)
     if isinstance(maxrec, bool) or not isinstance(maxrec, (int, np.integer)) or maxrec <= 0:
         raise ValueError("maxrec must be a positive integer")
     if (
@@ -1211,16 +1275,24 @@ async def fetch_gaia_working_catalog(
     if not math.isfinite(gaia_timeout_sec) or gaia_timeout_sec <= 0:
         raise ValueError("gaia_timeout_sec must be finite and positive")
 
+    maxrec = int(maxrec)
+    max_subdivision_depth = int(max_subdivision_depth)
+    max_physical_parts = int(max_physical_parts)
     diagnostics: dict[str, Any] = {
         "logical_queries": 1,
         "physical_parts": 0,
         "provider_attempts": 0,
         "overflow_splits": 0,
+        "statement_timeout_splits": 0,
         "rows_received": 0,
         "unique_sources": 0,
-        "maxrec": int(maxrec),
+        "maxrec": maxrec,
+        "max_subdivision_depth": max_subdivision_depth,
+        "max_physical_parts": max_physical_parts,
+        "gaia_timeout_sec": gaia_timeout_sec,
         "raw_cones": len(raw_cones),
         "unique_footprints": len(selected_cones),
+        "coverage_plan": coverage_plan,
         "providers_used": [],
         "provider_failures": [],
         "provider_failures_omitted": 0,
@@ -1238,66 +1310,55 @@ async def fetch_gaia_working_catalog(
         if not ordered_providers:
             raise RuntimeError("no async Gaia TAP providers configured")
 
-        def initial_query(provider: _GaiaTapProvider) -> str:
-            return _build_gaia_working_catalog_adql(
-                table_name=provider.table_name,
-                cones=selected_cones,
+        pending: list[tuple[_GaiaCone, _GaiaDecBand, int]] = [
+            ((ra, dec, radius), (None, None), 0)
+            for ra, dec, radius in reversed(coverage_plan["covering_cones"])
+        ]
+        while pending:
+            if diagnostics["physical_parts"] + len(pending) > max_physical_parts:
+                diagnostics["split_limit_reached"] = "max_physical_parts"
+                raise RuntimeError("maximum physical Gaia TAP part count exceeded")
+            cone, band, depth = pending.pop()
+            result = await _query_gaia_working_catalog_part(
+                ordered_providers,
+                cone=cone,
+                band=band,
                 mag_limit=mag_limit,
+                maxrec=maxrec,
+                diagnostics=diagnostics,
+                require_complete_coverage=require_complete_coverage,
             )
-
-        initial_rows = await _query_gaia_working_catalog_part(
-            ordered_providers,
-            query_for_provider=initial_query,
-            maxrec=int(maxrec),
-            diagnostics=diagnostics,
-            max_physical_parts=int(max_physical_parts),
-            require_complete_coverage=require_complete_coverage,
-        )
-        if initial_rows is None:
-            diagnostics["overflow_splits"] += 1
-            tiles = [
-                tile for tile in _subdivide_sky_tile((0.0, 360.0, -90.0, 90.0))
-                if _sky_tile_intersects_cones(tile, selected_cones)
-            ]
-            if not tiles:
-                raise RuntimeError("Gaia spatial subdivision produced no field coverage")
-            for tile in tiles:
-                await _fetch_gaia_working_catalog_tile(
-                    tile,
-                    depth=1,
-                    cones=selected_cones,
-                    providers=ordered_providers,
-                    mag_limit=mag_limit,
-                    maxrec=int(maxrec),
-                    max_subdivision_depth=int(max_subdivision_depth),
-                    max_physical_parts=int(max_physical_parts),
-                    require_complete_coverage=require_complete_coverage,
-                    diagnostics=diagnostics,
-                    rows_by_id=rows_by_id,
-                )
-        else:
-            diagnostics["rows_received"] += len(initial_rows)
-            _merge_working_catalog_rows(rows_by_id, initial_rows)
+            if isinstance(result, list):
+                try:
+                    diagnostics["rows_received"] += len(result)
+                    _merge_working_catalog_rows(rows_by_id, result)
+                finally:
+                    result.clear()
+                continue
+            if depth >= max_subdivision_depth:
+                diagnostics["split_limit_reached"] = "max_subdivision_depth"
+                raise RuntimeError("Gaia TAP part still exceeds limits at maximum split depth")
+            children = _split_gaia_dec_band(cone, band)
+            if children is None:
+                diagnostics["split_limit_reached"] = "spatial_resolution"
+                raise RuntimeError("Gaia TAP part cannot be safely reduced")
+            pending.extend((cone, child, depth + 1) for child in reversed(children))
+            diagnostics[f"{result}_splits"] += 1
 
         catalog = GaiaWorkingCatalog._from_unique_rows(rows_by_id)
         diagnostics["unique_sources"] = len(catalog)
         succeeded = True
         return catalog, diagnostics
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:  # noqa: BLE001 - discard partial rows and expose only sanitized diagnostics.
-        rows_by_id.clear()
-        if catalog is not None:
-            catalog.clear()
         diagnostics["partial_rows_discarded"] = True
         diagnostics["coverage_complete"] = False
         diagnostics["failure_type"] = type(exc).__name__
-        raise GaiaWorkingCatalogFetchError(diagnostics) from None
     finally:
-        if not succeeded:
-            rows_by_id.clear()
-            if catalog is not None:
-                catalog.clear()
+        rows_by_id.clear()
+        if not succeeded and catalog is not None:
+            catalog.close()
+    # Don't attach a provider/parser traceback that might retain its partial result.
+    raise GaiaWorkingCatalogFetchError(diagnostics) from None
 
 
 def _build_gaia_working_catalog_providers(timeout_sec: float) -> list[_GaiaTapProvider]:
@@ -1334,15 +1395,114 @@ def _normalise_working_cones(
             raise ValueError("each Gaia cone must contain numeric RA, Dec, and radius")
         try:
             ra, dec, radius = (float(value) for value in values)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError("each Gaia cone must contain numeric RA, Dec, and radius") from None
         if not all(math.isfinite(value) for value in (ra, dec, radius)):
             raise ValueError("Gaia cone coordinates and radius must be finite")
         if dec < -90.0 or dec > 90.0 or radius <= 0.0 or radius > 180.0:
             raise ValueError("Gaia cone Dec must be within [-90, 90] and radius within (0, 180]")
+        ra %= 360.0
         dec = 0.0 if dec == 0.0 else dec
-        normalized.add((ra % 360.0, dec, radius))
+        # Modulo can round a very small negative RA up to 360.0.
+        normalized.add((0.0 if ra == 360.0 else ra, dec, radius))
     return sorted(normalized)
+
+
+def _gaia_working_radius_limit(max_radius_deg: float) -> float:
+    if isinstance(max_radius_deg, (bool, np.bool_)):
+        raise TypeError("max_radius_deg must be finite and positive")
+    try:
+        limit = float(max_radius_deg)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("max_radius_deg must be finite and positive") from None
+    if not math.isfinite(limit) or limit <= 0.0:
+        raise ValueError("max_radius_deg must be finite and positive")
+    return min(180.0, limit)
+
+
+def _plan_gaia_working_coverage(
+    selected_cones: list[_GaiaCone], radius_limit: float
+) -> dict[str, Any]:
+    if not selected_cones:
+        raise ValueError("at least one selected Gaia cone is required")
+    if any(radius > radius_limit for _ra, _dec, radius in selected_cones):
+        raise ValueError("an individual Gaia cone exceeds max_radius_deg")
+
+    groups = [selected_cones]
+    caps: list[_GaiaCone] = []
+    while groups:
+        group = groups.pop()
+        centers = _unit_sky_vectors(
+            np.asarray([ra for ra, _dec, _radius in group], dtype=np.float64),
+            np.asarray([dec for _ra, dec, _radius in group], dtype=np.float64),
+        )
+        cap = _enclose_gaia_working_group(group, centers)
+        if cap[2] <= radius_limit:
+            caps.append(cap)
+            continue
+        if len(caps) + len(groups) + 2 > _GAIA_MAX_COVER_GROUPS or len(group) == 1:
+            raise ValueError("aggregate Gaia field footprint exceeds the bounded cover plan")
+        # Partition memberships by the widest Cartesian axis, not wrapped longitude.
+        # Every accepted group must independently prove its complete coverage.
+        axis = max(range(3), key=lambda index: max(centers[:, index]) - min(centers[:, index]))
+        ordered = [group[i] for i in sorted(range(len(group)), key=lambda i: centers[i, axis])]
+        mid = len(ordered) // 2
+        groups.extend((ordered[mid:], ordered[:mid]))
+
+    return {
+        "strategy": "bounded_spherical_caps_v1",
+        "covering_cones": [list(cap) for cap in sorted(set(caps))],
+        "split_strategy": "cap_declination_bands_v1",
+    }
+
+
+def _enclose_gaia_working_group(cones: list[_GaiaCone], centers: np.ndarray) -> _GaiaCone:
+    ra, dec, _radius = cones[0]
+    if all(
+        other_dec == dec and (other_ra == ra or abs(dec) == 90.0)
+        for other_ra, other_dec, _ in cones
+    ):
+        # Identical directions need no numerical inflation and can use the exact limit.
+        return (0.0 if abs(dec) == 90.0 else ra, dec, max(radius for _, _, radius in cones))
+
+    centroid_norm = float(np.linalg.norm(centers.mean(axis=0)))
+    if not math.isfinite(centroid_norm) or centroid_norm <= 32.0 * np.finfo(np.float64).eps:
+        raise ValueError("aggregate Gaia field footprint geometry is indeterminate")
+    try:
+        ra, dec, nominal_radius = _combine_cones(cones)
+    except Exception:  # noqa: BLE001 - no TAP request without a proved finite cap.
+        raise ValueError("aggregate Gaia field footprint geometry is indeterminate") from None
+    if not all(map(math.isfinite, (ra, dec, nominal_radius))) or not (
+        0.0 <= ra <= 360.0 and -90.0 <= dec <= 90.0 and nominal_radius > 0.0
+    ):
+        raise ValueError("aggregate Gaia field footprint geometry is indeterminate")
+
+    # Certify against the exact round-trippable literals that will appear in ADQL.
+    ra = float(_gaia_adql_number(ra)) % 360.0
+    dec = float(_gaia_adql_number(dec))
+    radius = nominal_radius
+    for other_ra, other_dec, other_radius in cones:
+        if other_dec == dec and (other_ra == ra or abs(dec) == 90.0):
+            radius = max(radius, other_radius)
+            continue
+        separation = _gaia_cover_separation_deg(ra, dec, other_ra, other_dec)
+        guarded = math.nextafter(separation + other_radius + _GAIA_ANGLE_GUARD_DEG, math.inf)
+        radius = max(radius, guarded)
+    # A 180-degree circle is the whole sphere; nothing beyond it needs to be covered.
+    return ra, dec, float(_gaia_adql_number(min(180.0, radius)))
+
+
+def _gaia_cover_separation_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    delta_ra = math.radians(math.remainder(ra2 - ra1, 360.0))
+    dec1_rad, dec2_rad = math.radians(dec1), math.radians(dec2)
+    cos1 = 0.0 if abs(dec1) == 90.0 else math.cos(dec1_rad)
+    cos2 = 0.0 if abs(dec2) == 90.0 else math.cos(dec2_rad)
+    sin1, sin2 = math.sin(dec1_rad), math.sin(dec2_rad)
+    cos_delta = math.cos(delta_ra)
+    # atan2(|cross|, dot) is well conditioned even close to coincidence/antipodes.
+    cross = math.hypot(cos2 * math.sin(delta_ra), cos1 * sin2 - sin1 * cos2 * cos_delta)
+    dot = sin1 * sin2 + cos1 * cos2 * cos_delta
+    return math.degrees(math.atan2(cross, dot))
 
 
 def _normalise_working_catalog_row(row: Any) -> tuple[str, float, float, float]:
@@ -1440,94 +1600,50 @@ def _unit_sky_vectors(ra_deg: np.ndarray, dec_deg: np.ndarray) -> np.ndarray:
     return np.column_stack((cos_dec * np.cos(ra_rad), cos_dec * np.sin(ra_rad), np.sin(dec_rad)))
 
 
+def _gaia_adql_number(value: float) -> str:
+    return format(value, ".17g")
+
+
 def _build_gaia_working_catalog_adql(
     *,
     table_name: str,
-    cones: Sequence[tuple[float, float, float]],
+    cone: _GaiaCone,
     mag_limit: float | None,
-    tile: tuple[float, float, float, float] | None = None,
+    band: _GaiaDecBand = (None, None),
 ) -> str:
-    cone_predicates = [
-        "CONTAINS(POINT('ICRS', ra, dec), "
-        f"CIRCLE('ICRS', {center_ra:.17g}, {center_dec:.17g}, {radius:.17g})) = 1"
-        for center_ra, center_dec, radius in cones
+    point = ", ".join(map(_gaia_adql_number, cone))
+    predicates = [
+        f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {point})) = 1",
     ]
-    predicates = ["(" + " OR ".join(cone_predicates) + ")"]
-    if tile is not None:
-        ra_low, ra_high, dec_low, dec_high = tile
-        ra_upper = "<=" if ra_high == 360.0 else "<"
-        dec_upper = "<=" if dec_high == 90.0 else "<"
-        predicates.extend(
-            (
-                f"ra >= {ra_low:.17g}",
-                f"ra {ra_upper} {ra_high:.17g}",
-                f"dec >= {dec_low:.17g}",
-                f"dec {dec_upper} {dec_high:.17g}",
-            )
-        )
+    lower, upper = band
+    if lower is not None:
+        predicates.append(f"dec >= {_gaia_adql_number(lower)}")
+    if upper is not None:
+        predicates.append(f"dec < {_gaia_adql_number(upper)}")
     if mag_limit is not None:
-        predicates.append(f"phot_g_mean_mag <= {mag_limit:.17g}")
-    return """
-        SELECT {columns}
-        FROM {table_name}
-        WHERE {where_clause}
-    """.format(
-        columns=", ".join(GAIA_WORKING_CATALOG_COLUMNS),
-        table_name=table_name,
-        where_clause=" AND ".join(predicates),
-    )
-
-
-def _working_cone_bounds(
-    cone: tuple[float, float, float],
-) -> tuple[tuple[tuple[float, float], ...], float, float]:
-    ra, dec, radius = cone
-    dec_low = max(-90.0, dec - radius)
-    dec_high = min(90.0, dec + radius)
-    if radius >= 90.0 - abs(dec):
-        return ((0.0, 360.0),), dec_low, dec_high
-    radius_rad = math.radians(radius)
-    dec_rad = math.radians(dec)
-    ratio = min(1.0, math.sin(radius_rad) / math.cos(dec_rad))
-    ra_half_width = math.degrees(math.asin(ratio))
-    ra_low = ra - ra_half_width
-    ra_high = ra + ra_half_width
-    if ra_low < 0.0:
-        ra_intervals = ((0.0, ra_high), (ra_low + 360.0, 360.0))
-    elif ra_high >= 360.0:
-        ra_intervals = ((0.0, ra_high - 360.0), (ra_low, 360.0))
-    else:
-        ra_intervals = ((ra_low, ra_high),)
-    return ra_intervals, dec_low, dec_high
-
-
-def _sky_tile_intersects_cones(
-    tile: tuple[float, float, float, float], cones: Sequence[tuple[float, float, float]]
-) -> bool:
-    ra_low, ra_high, dec_low, dec_high = tile
-    for cone in cones:
-        ra_intervals, cone_dec_low, cone_dec_high = _working_cone_bounds(cone)
-        if dec_high < cone_dec_low or dec_low > cone_dec_high:
-            continue
-        if any(ra_high >= low and ra_low <= high for low, high in ra_intervals):
-            return True
-    return False
-
-
-def _subdivide_sky_tile(
-    tile: tuple[float, float, float, float],
-) -> tuple[tuple[float, float, float, float], ...]:
-    ra_low, ra_high, dec_low, dec_high = tile
-    ra_mid = (ra_low + ra_high) / 2.0
-    dec_mid = (dec_low + dec_high) / 2.0
-    if ra_mid in (ra_low, ra_high) or dec_mid in (dec_low, dec_high):
-        return ()
+        predicates.append(f"phot_g_mean_mag <= {_gaia_adql_number(mag_limit)}")
     return (
-        (ra_low, ra_mid, dec_low, dec_mid),
-        (ra_low, ra_mid, dec_mid, dec_high),
-        (ra_mid, ra_high, dec_low, dec_mid),
-        (ra_mid, ra_high, dec_mid, dec_high),
+        f"SELECT {', '.join(GAIA_WORKING_CATALOG_COLUMNS)}\n"
+        f"FROM {table_name}\n"
+        f"WHERE {' AND '.join(predicates)}"
     )
+
+
+def _split_gaia_dec_band(
+    cone: _GaiaCone, band: _GaiaDecBand
+) -> tuple[_GaiaDecBand, _GaiaDecBand] | None:
+    _ra, dec, radius = cone
+    lower, upper = band
+    true_lower = max(-90.0, dec - radius) if lower is None else lower
+    true_upper = min(90.0, dec + radius) if upper is None else upper
+    mid = true_lower + (true_upper - true_lower) / 2.0
+    if min(mid - true_lower, true_upper - mid) <= _GAIA_ANGLE_GUARD_DEG:
+        return None
+    # At every interior latitude of the cap there is an interior point on its
+    # central meridian, so this cut strictly reduces *both* effective regions.
+    # Only interior bounds become predicates; the cap retains its inclusive
+    # exterior, including any pole, and no RA seam predicates are needed.
+    return (lower, mid), (mid, upper)
 
 
 def _async_tap_kwargs(method: Any, *, maxrec: int) -> dict[str, Any]:
@@ -1589,14 +1705,14 @@ def _tap_result_status(job: Any, results: Any = None) -> str | None:
 
 
 def _is_tap_overflow_status(status: str | None) -> bool:
-    return status in {"OVERFLOW", "MAXREC", "MAXREC_REACHED", "MAXREC EXCEEDED"}
+    return status in {"OVERFLOW", "MAXREC", "MAXREC_REACHED", "MAXREC EXCEEDED", "MAXREC_EXCEEDED"}
 
 
 def _tap_exception_status(exc: Exception) -> str | None:
     status = getattr(exc, "query_status", None)
     if status is not None:
         normalized = str(status).strip().upper()
-        if normalized in {"OK", "ERROR", "OVERFLOW", "MAXREC", "MAXREC_REACHED", "MAXREC EXCEEDED"}:
+        if normalized in {"OK", "ERROR"} or _is_tap_overflow_status(normalized):
             return normalized
     match = re.search(
         r"\bQUERY_STATUS\s*=\s*(OVERFLOW|MAXREC(?:_REACHED|\s+EXCEEDED)?)\b",
@@ -1608,25 +1724,46 @@ def _tap_exception_status(exc: Exception) -> str | None:
 
 def _record_provider_failure(diagnostics: dict[str, Any], provider_name: str, exc: Exception) -> None:
     failures = diagnostics["provider_failures"]
-    if len(failures) < 100:
-        failures.append({"provider": provider_name, "error": _format_provider_failure(exc)})
-    else:
+    if len(failures) >= 100:
         diagnostics["provider_failures_omitted"] += 1
+        return
+    category, status = _tap_transport_failure(exc) or ("provider_error", None)
+    tap = exc if isinstance(exc, TapJobError) else None
+    failures.append(
+        {
+            "provider": safe_server_message(provider_name)[:240] or "unnamed provider",
+            "error": _format_provider_failure(exc),
+            "category": tap.category if tap else category,
+            "stage": tap.stage if tap else "provider",
+            "phase": tap.phase if tap else None,
+            "http_status": tap.http_status if tap else status,
+            "server_error_code": tap.server_error_code if tap else None,
+            "server_message": tap.server_message if tap else None,
+            "executionduration": tap.executionduration if tap else None,
+        }
+    )
 
 
 async def _query_gaia_working_catalog_part(
     providers: Sequence[_GaiaTapProvider],
     *,
-    query_for_provider: Callable[[_GaiaTapProvider], str],
+    cone: _GaiaCone,
+    band: _GaiaDecBand,
+    mag_limit: float | None,
     maxrec: int,
     diagnostics: dict[str, Any],
-    max_physical_parts: int,
     require_complete_coverage: bool,
-) -> list[Any] | None:
-    if diagnostics["physical_parts"] >= max_physical_parts:
-        raise RuntimeError("maximum physical Gaia TAP part count exceeded")
+) -> list[Any] | Literal["overflow", "statement_timeout"]:
     diagnostics["physical_parts"] += 1
     part_number = diagnostics["physical_parts"]
+
+    def overflow(provider_name: str, status: str | None) -> Literal["overflow"]:
+        diagnostics["overflow_events"].append(
+            {"part": part_number, "provider": provider_name, "query_status": status}
+        )
+        _append_once(diagnostics["providers_used"], provider_name)
+        return "overflow"
+
     for provider in providers:
         provider_name = _sanitize_diagnostic_text(str(provider.name)) or "unnamed provider"
         client = provider.client
@@ -1639,59 +1776,48 @@ async def _query_gaia_working_catalog_part(
             )
             continue
         diagnostics["provider_attempts"] += 1
+        rows = None
         try:
-            query = query_for_provider(provider)
+            query = _build_gaia_working_catalog_adql(
+                table_name=provider.table_name, cone=cone, band=band, mag_limit=mag_limit
+            )
             job = await _call_async_tap(method, query, _async_tap_kwargs(method, maxrec=maxrec))
             status = _tap_result_status(job)
             if _is_tap_overflow_status(status):
-                diagnostics["overflow_events"].append(
-                    {"part": part_number, "provider": provider_name, "query_status": status}
-                )
-                _append_once(diagnostics["providers_used"], provider_name)
-                return None
+                return overflow(provider_name, status)
             if status == "ERROR":
                 raise _TapQueryStatusError("TAP async job reports QUERY_STATUS=ERROR")
 
             response = getattr(job, "response", None)
             if isinstance(response, _TapResponse) and not response.complete:
-                if _is_tap_overflow_status(response.query_status):
-                    diagnostics["overflow_events"].append(
-                        {
-                            "part": part_number,
-                            "provider": provider_name,
-                            "query_status": response.query_status,
-                        }
-                    )
-                    _append_once(diagnostics["providers_used"], provider_name)
-                    return None
                 raise _TapIncompleteResponseError(
                     "TAP response is incomplete",
                     query_status=response.query_status,
                 )
 
             results = await _call_async_job_results(job)
-            status = _tap_result_status(job, results)
-            if _is_tap_overflow_status(status):
-                diagnostics["overflow_events"].append(
-                    {"part": part_number, "provider": provider_name, "query_status": status}
-                )
-                _append_once(diagnostics["providers_used"], provider_name)
-                return None
-            if status == "ERROR":
+            job_status = _tap_result_status(job)
+            result_status = _tap_result_status(None, results)
+            if "ERROR" in (job_status, result_status):
                 raise _TapQueryStatusError("TAP async result reports QUERY_STATUS=ERROR")
+            for status in (result_status, job_status):
+                if _is_tap_overflow_status(status):
+                    return overflow(provider_name, status)
+            status = result_status or job_status
+            response = getattr(job, "response", None)
             if isinstance(response, _TapResponse) and not response.complete:
                 raise _TapIncompleteResponseError(
                     "TAP response is incomplete",
                     query_status=response.query_status,
                 )
 
-            rows = list(results)
+            rows = []
+            for row in results:
+                rows.append(row)
+                if len(rows) > maxrec:
+                    break
             if len(rows) >= maxrec and status != "OK":
-                diagnostics["overflow_events"].append(
-                    {"part": part_number, "provider": provider_name, "query_status": "MAXREC_REACHED"}
-                )
-                _append_once(diagnostics["providers_used"], provider_name)
-                return None
+                return overflow(provider_name, "MAXREC_REACHED")
             if len(rows) > maxrec:
                 raise _TapIncompleteResponseError(
                     "Gaia TAP response exceeded MAXREC despite reporting success"
@@ -1706,23 +1832,22 @@ async def _query_gaia_working_catalog_part(
                 diagnostics["coverage_complete"] = False
             _append_once(diagnostics["providers_used"], provider_name)
             return rows
-        except _TapIncompleteResponseError as exc:
-            status = _tap_exception_status(exc)
-            if _is_tap_overflow_status(status):
-                diagnostics["overflow_events"].append(
-                    {"part": part_number, "provider": provider_name, "query_status": status}
-                )
-                _append_once(diagnostics["providers_used"], provider_name)
-                return None
-            _record_provider_failure(diagnostics, provider_name, exc)
         except Exception as exc:  # noqa: BLE001 - providers are isolated and failures are sanitized.
-            status = _tap_exception_status(exc)
-            if _is_tap_overflow_status(status):
-                diagnostics["overflow_events"].append(
-                    {"part": part_number, "provider": provider_name, "query_status": status}
-                )
-                _append_once(diagnostics["providers_used"], provider_name)
-                return None
+            if rows is not None:
+                rows.clear()
+            if isinstance(exc, TapJobError) and exc.category == "statement_timeout":
+                _record_provider_failure(diagnostics, provider_name, exc)
+                return "statement_timeout"
+            is_transport_failure = _tap_transport_failure(exc) is not None or (
+                isinstance(exc, TapJobError)
+                and exc.category in {
+                    "http_error", "read_timeout", "transport_timeout", "transport_error",
+                }
+            )
+            if not is_transport_failure:
+                status = _tap_exception_status(exc)
+                if _is_tap_overflow_status(status):
+                    return overflow(provider_name, status)
             _record_provider_failure(diagnostics, provider_name, exc)
     raise _GaiaAllProvidersFailed({"all": "async TAP provider request failed"})
 
@@ -1730,66 +1855,6 @@ async def _query_gaia_working_catalog_part(
 def _append_once(values: list[str], value: str) -> None:
     if value not in values:
         values.append(value)
-
-
-async def _fetch_gaia_working_catalog_tile(
-    tile: tuple[float, float, float, float],
-    *,
-    depth: int,
-    cones: Sequence[tuple[float, float, float]],
-    providers: Sequence[_GaiaTapProvider],
-    mag_limit: float | None,
-    maxrec: int,
-    max_subdivision_depth: int,
-    max_physical_parts: int,
-    require_complete_coverage: bool,
-    diagnostics: dict[str, Any],
-    rows_by_id: dict[str, tuple[float, float, float]],
-) -> None:
-    if not _sky_tile_intersects_cones(tile, cones):
-        return
-    def tile_query(provider: _GaiaTapProvider) -> str:
-        return _build_gaia_working_catalog_adql(
-            table_name=provider.table_name,
-            cones=cones,
-            mag_limit=mag_limit,
-            tile=tile,
-        )
-
-    rows = await _query_gaia_working_catalog_part(
-        providers,
-        query_for_provider=tile_query,
-        maxrec=maxrec,
-        diagnostics=diagnostics,
-        max_physical_parts=max_physical_parts,
-        require_complete_coverage=require_complete_coverage,
-    )
-    if rows is not None:
-        diagnostics["rows_received"] += len(rows)
-        _merge_working_catalog_rows(rows_by_id, rows)
-        return
-
-    if depth >= max_subdivision_depth:
-        raise RuntimeError("Gaia TAP overflow remained after maximum spatial subdivision")
-    diagnostics["overflow_splits"] += 1
-    children = _subdivide_sky_tile(tile)
-    intersecting = [child for child in children if _sky_tile_intersects_cones(child, cones)]
-    if not intersecting:
-        raise RuntimeError("Gaia spatial subdivision produced no coverage for an overflowing part")
-    for child in intersecting:
-        await _fetch_gaia_working_catalog_tile(
-            child,
-            depth=depth + 1,
-            cones=cones,
-            providers=providers,
-            mag_limit=mag_limit,
-            maxrec=maxrec,
-            max_subdivision_depth=max_subdivision_depth,
-            max_physical_parts=max_physical_parts,
-            require_complete_coverage=require_complete_coverage,
-            diagnostics=diagnostics,
-            rows_by_id=rows_by_id,
-        )
 
 
 def query_gaia_for_frames(
@@ -2395,9 +2460,14 @@ def _record_query_provider(
 
 
 def _format_provider_failure(exc: Exception) -> str:
-    if isinstance(exc, requests.HTTPError):
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-        return f"{type(exc).__name__}: HTTP status {status}"
+    name = type(exc).__name__[:64]
+    if isinstance(exc, TapJobError):
+        suffix = f": {exc.server_message}" if exc.server_message else ""
+        return f"{name}: {exc}{suffix}"
+    if transport := _tap_transport_failure(exc):
+        category, status = transport
+        detail = f"HTTP status {status}" if category == "http_error" else category
+        return f"{name}: {detail}"
     message = str(exc)
     safe_runtime_prefixes = (
         "TAP HTTP request failed",
@@ -2412,18 +2482,31 @@ def _format_provider_failure(exc: Exception) -> str:
         (
             _TapQueryStatusError,
             _TapIncompleteResponseError,
-            ConnectionError,
-            TimeoutError,
-            requests.ConnectionError,
-            requests.Timeout,
         ),
     ) or (isinstance(exc, RuntimeError) and message.startswith(safe_runtime_prefixes))
     detail = (
-        _sanitize_diagnostic_text(message)
+        safe_server_message(message)[:240]
         if has_safe_detail
         else "provider request or response failed"
     )
-    return f"{type(exc).__name__}: {detail}"
+    return f"{name}: {detail}"
+
+
+def _tap_http_status(response: Any) -> int | None:
+    status = getattr(response, "status_code", None)
+    return status if type(status) is int and 100 <= status <= 599 else None
+
+
+def _tap_transport_failure(exc: Exception) -> tuple[str, int | None] | None:
+    if isinstance(exc, requests.HTTPError):
+        return "http_error", _tap_http_status(exc.response)
+    if isinstance(exc, requests.exceptions.ReadTimeout):
+        return "read_timeout", None
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return "transport_timeout", None
+    if isinstance(exc, (requests.exceptions.RequestException, ConnectionError)):
+        return "transport_error", None
+    return None
 
 
 def _query_gaia_cone(

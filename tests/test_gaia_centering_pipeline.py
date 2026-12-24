@@ -314,9 +314,9 @@ def test_recipe_gaia_tap_through_real_forced_measurement(
     assert " ".join(select.split()) == (
         "select source_id, ra, dec, phot_g_mean_mag from gaiadr3.gaia_source"
     )
-    assert "contains(" in where and "circle(" in where
+    assert where.count("contains(") == where.count("circle(") == 1
     assert ("phot_g_mean_mag" in where) == (tap_limit is not None)
-    assert maxrec == 50_000 and dump_to_file is False
+    assert maxrec == 200_000 and dump_to_file is False
 
     (catalog_result,) = result.catalog_results
     provenance = catalog_result["working_catalog_provenance"]
@@ -324,6 +324,8 @@ def test_recipe_gaia_tap_through_real_forced_measurement(
     assert provenance["fetch_status"] == "SUCCEEDED_COMPLETE"
     assert provenance["coverage_complete"] is True
     assert provenance["margin_arcmin"] == 2.0
+    assert provenance["coverage_plan"] == catalog_result["coverage_plan"]
+    assert provenance["covering_cone_count"] == 1
     counts = tuple(provenance[k] for k in ("logical_queries", "physical_parts", "provider_attempts"))
     assert counts == (1, 1, 1)
     fetched = n_bright + (tap_limit is None)
