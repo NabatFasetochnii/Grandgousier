@@ -22,15 +22,15 @@
 - The cleanup scope is only literal `auto_catalog_field_*` frame projections and unreferenced legacy `catalog_sources` rows. `gaia_dr3`, Objects, measurements, and science products are excluded. Object links, accepted detection matches, reference identities, explicit targets, pipeline-run targets, and other incoming-FK references are durable keep reasons. Exact planned/deleted row counts must agree; a mismatch raises and requires transaction rollback. The CLI transaction commits only on a successful apply report; the library caller owns commit/rollback. No cleanup or rollback trial is automated.
 - `gaia-tap-network-smoke` makes no request unless `--allow-network` is supplied. It uses a fixed Vega cone (0.001 deg; maximum radius 0.002 deg), G<=12, MAXREC 20, one physical part, subdivision depth 1, and 5-second request/wait limits. It exercises the configured three public TAP providers and a controlled fallback, has no database access, runs in a temporary working directory, suppresses provider output, and emits only bounded protocol/status/count diagnostics.
 - **Execution/acceptance status for this documentation pass:** no tests, PostgreSQL identity query, cleanup apply/rollback, cache prune, live TAP request, archive/Stage-2 run, or release build was run. These source descriptions are not evidence of PostgreSQL integration, live runtime, science, or release acceptance.
-## 2026-12-26 Explicit registered-catalog Stage-2 route — implemented; server validation open
+## 2026-12-26 Bounded photometry-catalog Stage-2 route — implemented; server validation open
 - Run the catalog-first route with the existing field command:
   ```powershell
   python -m grandgousier.cli --database-url $env:GRANDGOUSIER_DATABASE_URL `
     process-field-archive --processed-root C:\path\to\processed `
-    --field-id <FIELD_ID> --catalog-name <REGISTERED_CATALOG> `
+    --field-id <FIELD_ID> --catalog-name gaia_dr3 `
     --stage2-recipe photometry_catalog_v1 --execute --resume
   ```
-- `photometry_catalog_v1` requires a non-empty registered catalog and never falls back to Gaia or another network acquisition. Stage-3 policies are not accepted; `--resume` skips READY batches and explicitly resumes incomplete Stage-2 work.
+- `photometry_catalog_v1` uses the automatic field-scoped Gaia DR3 working catalog for the `gaia_dr3` namespace. An explicitly named non-Gaia catalog remains existing-catalog mode and must have non-empty evidence; it does not fall back to Gaia. Stage-3 policies are not accepted; `--resume` skips READY batches and explicitly resumes incomplete Stage-2 work.
 - This route measures and publishes Stage-2 BASE/SCIENCE products, then stops with workflow status `READY_STAGE2`; it does not run Stage 3/M0, M5, candidate/object diagnostics, or per-series light-curve-summary JSON. Its output is limited to a compact route manifest and Stage-2 recipe-readiness provenance. Parquet Stage-3/global fields remain null/`NOT_REQUESTED` without an explicit immutable M4 generation.
 - No live database, server, network, archive, or real-data execution has been performed for this route here. Server readiness, archive completeness, and scientific acceptance remain **UNVERIFIED**; local focused tests and static checks do not change that boundary.
 

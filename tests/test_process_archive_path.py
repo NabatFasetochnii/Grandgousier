@@ -31,14 +31,32 @@ from grandgousier.instruments.base import InstrumentProfile
 from grandgousier.io.archive_indexer import index_archive_paths
 
 
-def test_photometry_catalog_recipe_requires_explicit_catalog_before_archive_scan(tmp_path):
-    with pytest.raises(ValueError, match="requires an explicit registered"):
-        process_archive_path(
-            object(),
-            root=tmp_path,
-            stage2_recipe="photometry_catalog_v1",
-            catalog_name=None,
-        )
+def test_photometry_catalog_recipe_allows_automatic_gaia_without_registered_catalog(
+    monkeypatch, tmp_path
+):
+    detected = _detected_master("AUTO_PHOTOMETRY")
+    monkeypatch.setattr(
+        auto_process_module,
+        "scan_archive_path",
+        lambda *_args, **_kwargs: ([detected], [], []),
+    )
+    monkeypatch.setattr(auto_process_module, "load_auto_profiles", lambda **_kwargs: {})
+    monkeypatch.setattr(
+        auto_process_module,
+        "plan_file_science_selection",
+        lambda *_args, **_kwargs: SimpleNamespace(summary={}, rows=[]),
+    )
+
+    result = process_archive_path(
+        FakeSession(),
+        root=tmp_path,
+        stage2_recipe="photometry_catalog_v1",
+        catalog_name=None,
+        execute=False,
+    )
+
+    assert result.status == "PLAN"
+    assert result.catalog_name == "gaia_dr3"
 
 
 class FakeQuery:
@@ -1032,7 +1050,7 @@ def test_orchestration_execute_binds_and_records_real_stage2_recipe(
     monkeypatch.setattr(runner, "_insert_pipeline_run", capture_at_recipe_insert)
     result = field_archive.run_field_archive_workflow(
         database_url=None, processed_root=tmp_path, field_id=10, catalog_name="gaia_dr3",
-        policies=[field_archive.parse_stage3_policy("V:15:76")], execute=True,
+        policies=[], stage2_recipe="photometry_catalog_v1", execute=True,
         out_root=tmp_path / "reports",
     )
     assert result.status == "FAILED_STAGE2"  # deliberate stop before science or writes
@@ -1041,6 +1059,7 @@ def test_orchestration_execute_binds_and_records_real_stage2_recipe(
     assert handoff["exact_paths"] == expected_paths
     assert handoff["resume_series_ids"] == resume_ids
     assert handoff["catalog_name"] is None
+    assert handoff["stage2_recipe"] == "photometry_catalog_v1"
     [recipe] = recipes
     assert recipe["frame_ids"] == frame_ids
     assert recipe["field_id"] == 10
@@ -1048,13 +1067,18 @@ def test_orchestration_execute_binds_and_records_real_stage2_recipe(
     assert recipe["local_com_max_shift_pix"] == 2.0
     assert recipe["frame_shift_min_matches"] == 20
     assert recipe["max_working_sources_per_frame"] == 2000
+    assert recipe["enable_detection_branch"] is True
     policy = recipe["quality_policy"]
     assert policy["detection_branch_requested"] is True
-    assert policy["require_detection_support_requested"] is None
+    assert policy["detection_branch_enabled"] is True
+    assert policy["require_detection_support_requested"] is False
     assert policy["require_detection_support_effective"] is False
     assert policy["astrometric_centering"]["neighbor_completeness_proven"] is True
     assert recipe["working_catalog_provenance"]["magnitude_limit"] is None
-    assert assess_stage2_recipe_json(recipe).ready
+    compatibility = assess_stage2_recipe_json(
+        recipe, required_recipe="photometry_catalog_v1"
+    )
+    assert compatibility.stage2_ready
 
 
 @pytest.mark.parametrize(
@@ -2270,7 +2294,15 @@ def test_explicit_catalog_path_does_not_fetch_or_pass_working_catalog(monkeypatc
     observed = []
 
     def fake_pipeline(_session, config, **kwargs):
-        observed.append((config.catalog_name, config.skip_object_qc, kwargs))
+        observed.append(
+            (
+                config.catalog_name,
+                config.skip_object_qc,
+                config.skip_detection,
+                config.skip_detection_catalog_match,
+                kwargs,
+            )
+        )
         result = _fake_pipeline_result()
         result.calibration_names = {"science": "science_v"}
         return result
@@ -2294,7 +2326,7 @@ def test_explicit_catalog_path_does_not_fetch_or_pass_working_catalog(monkeypatc
     )
 
     assert result.catalog_name == "named-reference"
-    assert observed == [("named-reference", True, {})]
+    assert observed == [("named-reference", True, False, False, {})]
     assert result.catalog_results[0]["mode"] == "explicit_existing"
     assert result.light_curve_summaries == []
 

@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from sqlalchemy import text
 
@@ -358,7 +358,8 @@ def run_field_archive_workflow(
         catalog_name is None or not str(catalog_name).strip()
     ):
         raise ValueError(
-            "photometry_catalog_v1 requires an explicit registered --catalog-name"
+            "photometry_catalog_v1 requires a catalog namespace for planning "
+            "and identity selection (use gaia_dr3 for automatic Gaia)"
         )
     if stage2_only_catalog_route and policies:
         raise ValueError("photometry_catalog_v1 does not accept Stage-3 policies")
@@ -592,11 +593,10 @@ def run_field_archive_workflow(
                 archive_result = process_archive_path(
                     session,
                     root=str(root),
-                    catalog_name=(
-                        str(catalog_name)
-                        if stage2_only_catalog_route
-                        else field_archive_stage2_catalog_name(catalog_name)
-                    ),
+                    # Keep the field's planning/identity namespace (normally
+                    # gaia_dr3), but translate the automatic Gaia namespace to
+                    # the process-archive-path sentinel at the boundary.
+                    catalog_name=field_archive_stage2_catalog_name(catalog_name),
                     execute=True,
                     instrument_profile=instrument_profile,
                     recursive=False,
@@ -1027,47 +1027,15 @@ def _group_detected_by_parent(
                 "paths": paths,
                 "parents": parents,
                 "relative_parents": relative_parents,
-                "site_timezones": dict(sorted(site_timezones.items(), key=lambda pair: pair[0].casefold())),
+                "site_timezones": dict(
+                    sorted(site_timezones.items(), key=lambda pair: pair[0].casefold())
+                ),
                 "object_names": sorted({str(row.object_name) for row in rows if row.object_name}),
                 "filters": sorted({str(row.filter_name) for row in rows if row.filter_name}),
                 "max_series_like_group_files": max(series_like_counts.values(), default=0),
             }
         )
-        return {
-            "path": str(root),
-            "relative_path": relative_path,
-            "observation_date": observation_date,
-            "observation_dates": [observation_date] if observation_date else [],
-            "date_ambiguous": observation_date is None,
-            "date_problem": "DATE-OBS is missing; local operational date cannot be determined"
-            if observation_date is None
-            else None,
-            "paths": paths,
-            "source_directories": source_directories,
-            "object_names": sorted({str(row.object_name) for row in rows if getattr(row, "object_name", None)}),
-            "filters": sorted({str(row.filter_name) for row in rows if getattr(row, "filter_name", None)}),
-            "max_series_like_group_files": max(series_like_counts.values(), default=0),
-        }
-
-    result = [
-        batch_item(rows, observation_date, observation_date)
-        for observation_date, rows in sorted(by_date.items())
-    ]
-    result.extend(
-        batch_item(rows, None, _relative_or_self(parent, root))
-        for parent, rows in sorted(undated_by_parent.items(), key=lambda item: str(item[0]).casefold())
-    )
     return result
-
-
-def _group_detected_by_parent(
-    root: Path,
-    detected: Sequence[Any],
-    **policy_options: Any,
-) -> list[dict[str, Any]]:
-    """Backward-compatible private alias for operational-date grouping."""
-
-    return _group_detected_by_operational_date(root, detected, **policy_options)
 
 
 def _inspect_batch_db_state(

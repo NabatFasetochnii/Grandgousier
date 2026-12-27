@@ -552,18 +552,15 @@ def process_archive_path(
         )
     stage2_only_catalog_route = stage2_recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
     if stage2_only_catalog_route:
-        if catalog_name is None or not str(catalog_name).strip():
-            raise ValueError(
-                "photometry_catalog_v1 requires an explicit registered --catalog-name; "
-                "automatic Gaia acquisition is disabled"
-            )
         if allow_empty_catalog:
             raise ValueError(
-                "photometry_catalog_v1 requires a non-empty registered catalog; "
-                "--allow-empty-catalog is not permitted"
+                "photometry_catalog_v1 does not permit --allow-empty-catalog; "
+                "automatic or explicit catalog evidence must be non-empty"
             )
         # The recipe is an explicit frozen route.  Do not let generic
-        # process-archive defaults re-enable excluded callbacks.
+        # process-archive defaults re-enable excluded callbacks.  Its
+        # measurement path deliberately retains detector -> catalog matcher ->
+        # COM support for adaptive-ellipse photometry.
         photometry_estimator = "adaptive_ellipse"
         aperture_correction_plane_policy = "evidence"
         exclude_bad_pre_qc_frames = True
@@ -572,7 +569,7 @@ def process_archive_path(
         catalog_edge_margin_pix = 20.0
         ensemble_min_ref_stars_per_frame = 20
         skip_aperture_correction = False
-        enable_detection_branch = False
+        enable_detection_branch = True
         enable_psf_field_diagnostics = False
         enable_photometric_frame_qc = False
         require_detection_support = False

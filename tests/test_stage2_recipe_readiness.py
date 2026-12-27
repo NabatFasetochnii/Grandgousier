@@ -103,13 +103,12 @@ def test_photometry_catalog_recipe_is_stage2_ready_and_disables_excluded_callbac
     recipe = _stage2_recipe_kwargs("photometry_catalog_v1")
     # The persisted runner provenance carries this effective value in
     # quality_policy, not as a FieldPipelineConfig field.
-    recipe.pop("enable_detection_branch")
     recipe.update(
         {
             "recipe_version": "field_pipeline_v10",
             "skip_aperture_stability_qc": True,
             "quality_policy": {
-                "detection_branch_enabled": False,
+                "detection_branch_enabled": True,
                 "astrometric_centering": {
                     **GAIA_WCS_COM_POLICY,
                     "fwhm_header_unit": "arcsec",
@@ -129,7 +128,8 @@ def test_photometry_catalog_recipe_is_stage2_ready_and_disables_excluded_callbac
     assert result.ready is False
     assert result.stage2_ready is True
     assert recipe["stage2_recipe"] == "photometry_catalog_v1"
-    assert recipe["quality_policy"]["detection_branch_enabled"] is False
+    assert recipe["enable_detection_branch"] is True
+    assert recipe["quality_policy"]["detection_branch_enabled"] is True
     assert recipe["require_detection_support"] is False
     assert recipe["enable_psf_field_diagnostics"] is False
     assert recipe["enable_color_calibration"] is False

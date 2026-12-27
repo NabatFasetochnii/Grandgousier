@@ -905,7 +905,7 @@ def test_photometry_catalog_route_stops_after_stage2_without_gaia_or_stage3(
             return False
 
         def execute(self, statement, params=None):
-            assert "FROM frames fr" in str(statement)
+            assert "frame_locations" in str(statement)
             return FakeMappedResult()
 
     class FakeSessionFactory:

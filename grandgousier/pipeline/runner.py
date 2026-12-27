@@ -1015,6 +1015,7 @@ def _run_field_pipeline(
     recipe["field_id"] = field_id
     recipe["series_id"] = series_id
     recipe["frame_ids"] = selected_frame_ids
+    recipe["enable_detection_branch"] = bool(detection_policy["detection_branch_enabled"])
     if working_catalog_provenance is not None:
         recipe["working_catalog_provenance"] = working_catalog_provenance
     recipe["quality_policy"] = {

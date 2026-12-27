@@ -256,5 +256,5 @@ def test_cli_process_field_archive_forwards_to_service(monkeypatch, tmp_path: Pa
     assert code == 0
     assert seen["config"].field_id == 33
     assert seen["config"].stage3_policies[0].reference_series_id == 76
-    assert seen["config"].default_timezone == "Europe/Moscow"
+    assert seen["config"].observing_day_policy.default_timezone == "Europe/Moscow"
     assert "Field-archive job" in capsys.readouterr().out

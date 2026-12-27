@@ -64,7 +64,7 @@ _STAGE3_SCALE_V1_PROCESS_KWARGS: dict[str, Any] = {
 _PHOTOMETRY_CATALOG_V1_PROCESS_KWARGS: dict[str, Any] = {
     **_STAGE3_SCALE_V1_PROCESS_KWARGS,
     "random_error_model": PHYSICAL_APERTURE_ERROR_MODEL,
-    "enable_detection_branch": False,
+    "enable_detection_branch": True,
     "require_detection_support": False,
     "enable_psf_field_diagnostics": False,
     "enable_photometric_frame_qc": False,
@@ -344,7 +344,7 @@ def assess_stage2_recipe_json(
 def _assess_photometry_catalog_recipe_json(
     recipe_json: Mapping[str, Any],
 ) -> Stage2RecipeCompatibility:
-    """Validate the explicit-catalog Stage-2-only recipe lineage."""
+    """Validate the Stage-2-only measurement recipe lineage."""
 
     required_recipe = STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
     missing: list[str] = []
@@ -435,9 +435,9 @@ def _assess_photometry_catalog_recipe_json(
         detection_enabled = quality_policy.get("detection_branch_enabled")
         if detection_enabled is None:
             missing.append("missing:quality_policy.detection_branch_enabled")
-        elif not _semantic_equal(detection_enabled, False):
+        elif not _semantic_equal(detection_enabled, True):
             mismatch.append(
-                "quality_policy.detection_branch_enabled:expected=false,"
+                "quality_policy.detection_branch_enabled:expected=true,"
                 f"actual={_fmt(detection_enabled)}"
             )
         centering_policy = quality_policy.get("astrometric_centering")

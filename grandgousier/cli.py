@@ -1583,8 +1583,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--stage2-recipe",
         choices=("stage3_scale_v1", "photometry_catalog_v1"),
         default="stage3_scale_v1",
-        help="Stage-2 recipe; photometry_catalog_v1 requires an explicit registered catalog and stops after Stage 2",
-    )
+        help="Stage-2 recipe; photometry_catalog_v1 uses automatic Gaia when --catalog-name is omitted and stops after Stage 2",
     )
     p_process_path.add_argument("--execute", action="store_true", help="Write to DB and run pipelines; omitted means plan-only")
     p_process_path.add_argument("--plan-only", action="store_true", help="Alias for the default non-writing planning mode")
@@ -1855,7 +1854,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--stage2-recipe",
         choices=("stage3_scale_v1", "photometry_catalog_v1"),
         default=None,
-        help="Frozen Stage-2 scientific recipe; photometry_catalog_v1 requires an explicit catalog and stops after Stage 2",
+        help="Frozen Stage-2 scientific recipe; photometry_catalog_v1 uses automatic Gaia for the gaia_dr3 namespace and stops after Stage 2",
     )
     p_field_archive.add_argument(
         "--stage3-policy",
@@ -6388,6 +6387,10 @@ def _observing_day_policy_from_sources(
                 del site_timezones[existing_site]
         site_timezones[canonical_site] = timezone_name.strip()
 
+    default_timezone = getattr(args, "default_timezone", None)
+    if default_timezone is None:
+        default_timezone = getattr(args, "default_site_timezone", None)
+
     return ObservingDayPolicy(
         boundary_local_time=(
             getattr(args, "observing_day_boundary_local", None)
@@ -6396,9 +6399,7 @@ def _observing_day_policy_from_sources(
         ),
         site_timezones=site_timezones,
         default_timezone=(
-            getattr(args, "default_site_timezone", None)
-            if getattr(args, "default_site_timezone", None) is not None
-            else policy.default_timezone
+            default_timezone if default_timezone is not None else policy.default_timezone
         ),
     )
 

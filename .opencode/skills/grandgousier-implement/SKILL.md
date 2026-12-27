@@ -20,6 +20,10 @@ description: Use for implementing a scoped Grandgousier correction or feature wi
 13. Compare the final diff with the task, including files touched and behavior intentionally left unchanged.
 14. Report exact checks, restrictions, and remaining work. Never label an unrun check as PASS.
 
+### Current-main/upstream verification
+
+- For a task targeting current main or another upstream, first verify the actual working directory, HEAD, file status, and ancestry to the selected upstream. A branch name, chat memory, or the presence of a new skill file does not prove checkout identity. Use an older base for historical reproduction only when the task explicitly states that scope.
+
 ## Ordinary Markdown-only work
 
 - Read the applicable instructions and the target text, then make the smallest textual edit.

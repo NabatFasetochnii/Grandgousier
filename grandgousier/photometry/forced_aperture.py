@@ -870,65 +870,6 @@ def run_forced_aperture_photometry(
             _timing_add("prefetch_existing_measurement_counts", phase_started)
             result.existing_measurement_check_strategy = "BULK_GROUPED_COUNTS_V1"
 
-    adaptive_detections_by_frame: dict[int, list[dict[str, Any]]] = {}
-    if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"} and not fast_complete_reuse:
-        adaptive_detections_by_frame = _load_detection_rows(
-            session,
-            frame_ids=[int(frame.frame_id) for frame in frames],
-            algorithm=adaptive_detection_algorithm,
-            detection_run_id=source_detection_run_id,
-        )
-
-    center_refinements = {}
-    if not fast_complete_reuse:
-        current_matches = _select_current_gaia_wcs_com_matches(
-            session,
-            frame_ids=[int(frame.frame_id) for frame in frames],
-            source_detection_run_id=source_detection_run_id,
-            catalog_match_run_id=catalog_match_run_id,
-        )
-        source_ids_by_catalog_source_id = {
-            int(source.catalog_source_id): str(source.source_id)
-            for frame_links in prefetched_links.values()
-            for _link, source in frame_links
-        }
-        nearest_neighbor_by_source_id: dict[str, float | None] = {}
-        if neighbor_completeness_proven and working_catalog is not None and current_matches:
-            matched_source_ids = sorted(
-                {
-                    str(row["source_id"])
-                    for frame_rows in current_matches.values()
-                    for row in frame_rows
-                    if row.get("source_id") is not None
-                }
-            )
-            try:
-                nearest_neighbor_by_source_id = (
-                    working_catalog.nearest_neighbor_separations(matched_source_ids)
-                )
-            except Exception:  # noqa: BLE001 - neighbor failures disable only local COM.
-                # A transient neighbor-index failure only disables local COM; exact
-                # accepted matches can still support the guarded frame translation.
-                nearest_neighbor_by_source_id = {}
-        center_refinements = build_gaia_wcs_com_refinements(
-            {
-                frame_id: [link for link, _source in frame_links]
-                for frame_id, frame_links in prefetched_links.items()
-            },
-            current_matches,
-            {int(frame.frame_id): frame for frame in frames},
-            candidate_pair_evidence_by_frame=candidate_pair_evidence_by_frame,
-            source_ids_by_catalog_source_id=source_ids_by_catalog_source_id,
-            nearest_neighbor_by_source_id=nearest_neighbor_by_source_id,
-            neighbor_completeness_proven=neighbor_completeness_proven,
-            neighbor_query_margin_arcmin=neighbor_query_margin_arcmin,
-            source_detection_run_id=source_detection_run_id,
-            catalog_match_run_id=catalog_match_run_id,
-            aperture_radius_pix=float(aperture_radius_pix),
-            fwhm_header_unit=fwhm_header_unit,
-            policy=centering_policy,
-        )
-
     # PostgreSQL fresh immutable BASE generations can be streamed directly into
     # measurements. Existing/legacy targets retain the staging + UPSERT path.
     copy_stage: PostgresMeasurementCopyStage | None = None

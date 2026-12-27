@@ -33,12 +33,18 @@ _INJECTED = 10_000.0
 class _Rows:
     def __init__(self, rows):
         self.rows = rows
+        self._offset = 0
 
     def all(self):
         return self.rows
 
     def mappings(self):
         return self
+
+    def fetchmany(self, size):
+        start = self._offset
+        self._offset += int(size)
+        return self.rows[start:self._offset]
 
 
 class _Storage:
@@ -104,7 +110,7 @@ class _Storage:
             return _Rows(rows)
         if "source_detection_id" in columns:
             assert binds["detection_run_id_1"] == _RUN_IDS["SOURCE_DETECTION"]
-            assert binds["frame_id_1"] == [_FRAME_ID]
+            assert binds["frame_id_1"] in (_FRAME_ID, [_FRAME_ID])
             return _Rows(list(self.detections.values()))
         if "object_id" in columns:  # Gaia promotion checks for existing associations.
             assert not self.sources
