@@ -24,6 +24,8 @@ from grandgousier.db.models import (
 
 
 PSF_FIELD_DIAGNOSTICS_ALGORITHM = "second_moments_spatial_v1"
+PSF_DETECTION_FETCH_BATCH_SIZE = 2048
+PSF_IDENTITY_FETCH_BATCH_SIZE = 1024
 _FWHM_FACTOR = 2.0 * math.sqrt(2.0 * math.log(2.0))
 _SPATIAL_METRICS = ("fwhm_geom", "fwhm_major", "fwhm_minor", "ellipticity", "growth_delta_mag")
 
@@ -60,6 +62,12 @@ class PsfFieldDiagnosticsResult:
     detection_rows: int = 0
     selected_source_rows: int = 0
     measured_sources: int = 0
+    detection_read_strategy: str = "PER_FRAME_BOUNDED_FETCH_V1"
+    identity_read_strategy: str = "PER_FRAME_BOUNDED_FETCH_V1"
+    detection_fetch_batch_size: int = PSF_DETECTION_FETCH_BATCH_SIZE
+    identity_fetch_batch_size: int = PSF_IDENTITY_FETCH_BATCH_SIZE
+    max_detection_rows_in_memory: int = 0
+    max_identity_rows_in_memory: int = 0
     algorithm: str = PSF_FIELD_DIAGNOSTICS_ALGORITHM
     sources_csv: str | None = None
     frames_csv: str | None = None
@@ -118,27 +126,28 @@ def analyze_psf_field(
         result.warnings.append("no frames selected")
         return result
 
-    selected_ids = [int(frame.frame_id) for frame in frames]
-    detection_rows = _load_detection_rows(
-        session,
-        frame_ids=selected_ids,
-        algorithm=detection_algorithm,
-    )
-    result.detection_rows = sum(len(rows) for rows in detection_rows.values())
-    detection_identities = _load_detection_identities(
-        session, frame_ids=selected_ids
-    )
-
     source_records: list[dict[str, Any]] = []
     frame_records: list[dict[str, Any]] = []
 
     for frame in tqdm(frames, desc="PSF field diagnostics", unit="frame"):
         frame_id = int(frame.frame_id)
+        rows = _load_detection_rows_for_frame(
+            session,
+            frame_id=frame_id,
+            algorithm=detection_algorithm,
+        )
+        identities = _load_detection_identities_for_frame(session, frame_id=frame_id)
+        result.detection_rows += len(rows)
+        result.max_detection_rows_in_memory = max(
+            result.max_detection_rows_in_memory, len(rows)
+        )
+        result.max_identity_rows_in_memory = max(
+            result.max_identity_rows_in_memory, len(identities)
+        )
         path = Path(frame.raw_path)
         if not path.exists():
             result.skipped_missing_file += 1
             continue
-        rows = detection_rows.get(frame_id, [])
         if not rows:
             result.frames_without_detections += 1
             continue
@@ -178,7 +187,7 @@ def analyze_psf_field(
                 shape = None
             if shape is None:
                 continue
-            identity = detection_identities.get(int(det["source_detection_id"]), {})
+            identity = identities.get(int(det["source_detection_id"]), {})
             record = {
                 "frame_id": frame_id,
                 "date_obs": frame.date_obs.isoformat() if frame.date_obs is not None else None,
@@ -206,16 +215,17 @@ def analyze_psf_field(
 
         result.analyzed_frames += 1
         result.measured_sources += len(local_records)
-        source_records.extend(local_records)
-        frame_records.append(
-            _summarize_frame(
-                frame=frame,
-                image_shape=(ny, nx),
-                records=local_records,
-                clip_sigma=clip_sigma,
-                n_iterations=n_iterations,
+        if out_dir is not None:
+            source_records.extend(local_records)
+            frame_records.append(
+                _summarize_frame(
+                    frame=frame,
+                    image_shape=(ny, nx),
+                    records=local_records,
+                    clip_sigma=clip_sigma,
+                    n_iterations=n_iterations,
+                )
             )
-        )
 
     if out_dir is None:
         return result
@@ -473,15 +483,29 @@ def _select_frames(
     return list(session.scalars(stmt).all())
 
 
-def _load_detection_rows(
+def _iter_mapping_rows_bounded(
+    session: Session,
+    statement,
+    *,
+    batch_size: int,
+):
+    """Yield database mappings in bounded batches."""
+
+    mappings = session.execute(statement).mappings()
+    while True:
+        batch = mappings.fetchmany(int(batch_size))
+        if not batch:
+            return
+        yield from batch
+
+
+def _load_detection_rows_for_frame(
     session: Session,
     *,
-    frame_ids: list[int],
+    frame_id: int,
     algorithm: str,
     detection_run_id: int | None = None,
-) -> dict[int, list[dict[str, Any]]]:
-    if not frame_ids:
-        return {}
+) -> list[dict[str, Any]]:
     stmt = (
         select(
             SourceDetection.source_detection_id,
@@ -496,28 +520,52 @@ def _load_detection_rows(
         .select_from(SourceDetection)
         .join(DetectionRunFrame, DetectionRunFrame.detection_run_frame_id == SourceDetection.detection_run_frame_id)
         .join(DetectionRun, DetectionRun.detection_run_id == DetectionRunFrame.detection_run_id)
-        .where(DetectionRunFrame.frame_id.in_(frame_ids))
+        .where(DetectionRunFrame.frame_id == int(frame_id))
         .where(DetectionRun.run_kind == SOURCE_DETECTION_RUN)
         .where(DetectionRun.algorithm == algorithm)
-        .order_by(DetectionRunFrame.frame_id, SourceDetection.snr.desc().nullslast())
+        .order_by(SourceDetection.snr.desc().nullslast())
     )
     if detection_run_id is not None:
         stmt = stmt.where(DetectionRun.detection_run_id == int(detection_run_id))
-    grouped: dict[int, list[dict[str, Any]]] = {}
-    for row in session.execute(stmt).mappings().all():
-        grouped.setdefault(int(row["frame_id"]), []).append(dict(row))
-    return grouped
+    return [
+        dict(row)
+        for row in _iter_mapping_rows_bounded(
+            session,
+            stmt,
+            batch_size=PSF_DETECTION_FETCH_BATCH_SIZE,
+        )
+    ]
 
 
-def _load_detection_identities(
+def _load_detection_rows(
     session: Session,
     *,
     frame_ids: list[int],
+    algorithm: str,
+    detection_run_id: int | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Compatibility wrapper around bounded per-frame detection reads."""
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for frame_id in frame_ids:
+        rows = _load_detection_rows_for_frame(
+            session,
+            frame_id=int(frame_id),
+            algorithm=algorithm,
+            detection_run_id=detection_run_id,
+        )
+        if rows:
+            grouped[int(frame_id)] = rows
+    return grouped
+
+
+def _load_detection_identities_for_frame(
+    session: Session,
+    *,
+    frame_id: int,
 ) -> dict[int, dict[str, Any]]:
     """Load nearest stored catalog identity for each detection when available."""
 
-    if not frame_ids:
-        return {}
     stmt = (
         select(
             DetectionCatalogMatch.source_detection_id,
@@ -529,7 +577,7 @@ def _load_detection_identities(
         .select_from(DetectionCatalogMatch)
         .join(DetectionRunFrame, DetectionRunFrame.detection_run_frame_id == DetectionCatalogMatch.detection_run_frame_id)
         .join(CatalogSource, CatalogSource.catalog_source_id == DetectionCatalogMatch.catalog_source_id)
-        .where(DetectionRunFrame.frame_id.in_(frame_ids))
+        .where(DetectionRunFrame.frame_id == int(frame_id))
         .where(DetectionCatalogMatch.match_status == "MATCHED")
         .order_by(
             DetectionCatalogMatch.source_detection_id,
@@ -538,7 +586,11 @@ def _load_detection_identities(
         )
     )
     identities: dict[int, dict[str, Any]] = {}
-    for row in session.execute(stmt).mappings().all():
+    for row in _iter_mapping_rows_bounded(
+        session,
+        stmt,
+        batch_size=PSF_IDENTITY_FETCH_BATCH_SIZE,
+    ):
         detection_id = int(row["source_detection_id"])
         if detection_id in identities:
             continue
@@ -548,6 +600,21 @@ def _load_detection_identities(
             "source_id": str(row["source_id"]),
             "sep_arcsec": _finite_float(row["sep_arcsec"]),
         }
+    return identities
+
+
+def _load_detection_identities(
+    session: Session,
+    *,
+    frame_ids: list[int],
+) -> dict[int, dict[str, Any]]:
+    """Compatibility wrapper around bounded per-frame identity reads."""
+
+    identities: dict[int, dict[str, Any]] = {}
+    for frame_id in frame_ids:
+        identities.update(
+            _load_detection_identities_for_frame(session, frame_id=int(frame_id))
+        )
     return identities
 
 

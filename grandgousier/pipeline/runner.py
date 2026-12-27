@@ -220,6 +220,7 @@ class PipelineRunResult:
 class FieldPipelineConfig:
     catalog_name: str
     calibration_prefix: str
+    stage2_recipe: str | None = None
     instrument_unit_id: int | None = None
     field_id: int | None = None
     series_id: int | None = None
@@ -449,6 +450,8 @@ class FieldPipelineConfig:
     skip_object_qc: bool = False
     skip_aperture_stability_qc: bool = False
     skip_field_report: bool = False
+    skip_target_resolution: bool = False
+    skip_random_error_validation: bool = False
     replace_detections: bool = True
     replace_detection_matches: bool = True
     dry_run: bool = False
@@ -1902,6 +1905,9 @@ def _run_field_pipeline(
                     diagnostics_out_dir=diagnostics_dir,
                     diagnose_performance=config.forced_photometry_diagnostics,
                     immutable_generation=bool(config.record_run and not config.dry_run),
+                    field_id=field_id,
+                    series_id=series_id,
+                    active_generation_scope=True,
                     astrometric_centering_algorithm=config.astrometric_centering_algorithm,
                     source_detection_run_id=source_detection_run_id,
                     catalog_match_run_id=catalog_match_run_id,
@@ -2143,7 +2149,11 @@ def _run_field_pipeline(
 
             add_step("aperture_zp_calibrate", _aperture_zp_step)
 
-        if not stop_due_to_no_usable_frames and not config.skip_ensemble:
+        if (
+            not stop_due_to_no_usable_frames
+            and not config.skip_ensemble
+            and not config.skip_target_resolution
+        ):
             def _resolve_target_step() -> dict[str, Any]:
                 nonlocal target_resolution, target_object_ids
                 source_name = calibration_names["aperture_zp"] if not config.skip_aperture_zp else aperture_photometry_source_name
@@ -2341,7 +2351,10 @@ def _run_field_pipeline(
             )
             return spatial_result
 
-        if not stop_due_to_no_usable_frames and not config.skip_ensemble:
+        if (
+            not stop_due_to_no_usable_frames
+            and not config.skip_ensemble
+        ):
             def _ensemble_step():
                 nonlocal current_ensemble_reference_object_ids
                 calibration_result = _run_ensemble_with_optional_spatial(
@@ -3030,7 +3043,11 @@ def _run_field_pipeline(
 
                 add_step("export_target_light_curve_color_calibrated", _target_light_curve_color_step)
 
-        if not stop_due_to_no_usable_frames and not config.skip_ensemble:
+        if (
+            not stop_due_to_no_usable_frames
+            and not config.skip_ensemble
+            and not config.skip_random_error_validation
+        ):
             def _random_error_validation_step():
                 validation_calibration = (
                     calibration_names.get("ensemble_internal") or current_ensemble_name

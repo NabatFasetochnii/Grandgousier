@@ -14,6 +14,7 @@ from grandgousier.cli import build_parser
 from grandgousier.orchestration.field_archive import _stage2_recipe_kwargs
 from grandgousier.pipeline.recipe_contracts import (
     MISSING_PROVENANCE,
+    READY_STAGE2_RECIPE,
     READY_STAGE3_RECIPE,
     RECIPE_MISMATCH,
     assess_stage2_recipe_json,
@@ -98,6 +99,45 @@ def test_automatic_stage2_recipe_checks_fetch_limit_and_effective_science_veto()
     assert assess_stage2_recipe_json(recipe).status == RECIPE_MISMATCH
     del recipe["working_catalog_provenance"]["magnitude_limit"]
     assert assess_stage2_recipe_json(recipe).status == MISSING_PROVENANCE
+def test_photometry_catalog_recipe_is_stage2_ready_and_disables_excluded_callbacks():
+    recipe = _stage2_recipe_kwargs("photometry_catalog_v1")
+    # The persisted runner provenance carries this effective value in
+    # quality_policy, not as a FieldPipelineConfig field.
+    recipe.pop("enable_detection_branch")
+    recipe.update(
+        {
+            "recipe_version": "field_pipeline_v10",
+            "skip_aperture_stability_qc": True,
+            "quality_policy": {
+                "detection_branch_enabled": False,
+                "astrometric_centering": {
+                    **GAIA_WCS_COM_POLICY,
+                    "fwhm_header_unit": "arcsec",
+                    "neighbor_completeness_proven": False,
+                },
+            },
+        }
+    )
+
+    result = assess_stage2_recipe_json(
+        recipe,
+        required_recipe="photometry_catalog_v1",
+    )
+
+    assert result.status == READY_STAGE2_RECIPE
+    assert result.status != READY_STAGE3_RECIPE
+    assert result.ready is False
+    assert result.stage2_ready is True
+    assert recipe["stage2_recipe"] == "photometry_catalog_v1"
+    assert recipe["quality_policy"]["detection_branch_enabled"] is False
+    assert recipe["require_detection_support"] is False
+    assert recipe["enable_psf_field_diagnostics"] is False
+    assert recipe["enable_color_calibration"] is False
+    assert recipe["skip_object_qc"] is True
+    assert recipe["skip_field_report"] is True
+    assert recipe["skip_target_resolution"] is True
+    assert recipe["skip_random_error_validation"] is True
+    assert recipe["make_light_curve_summary"] is False
 
 
 def test_centering_policy_cli_options_are_available_with_canonical_defaults():
@@ -152,6 +192,38 @@ def test_centering_policy_cli_options_are_available_with_canonical_defaults():
         assert configured.dynamic_aperture_factor == 0.8
         assert configured.dynamic_crowding_factor == 1.3
         assert configured.fwhm_header_unit == "pix"
+
+
+def test_photometry_catalog_recipe_is_available_on_archive_parsers():
+    parser = build_parser()
+    path_args = parser.parse_args(
+        [
+            "process-archive-path",
+            "--path",
+            ".",
+            "--catalog-name",
+            "registered_catalog",
+            "--stage2-recipe",
+            "photometry_catalog_v1",
+        ]
+    )
+    field_args = parser.parse_args(
+        [
+            "process-field-archive",
+            "--processed-root",
+            ".",
+            "--field-id",
+            "33",
+            "--catalog-name",
+            "registered_catalog",
+            "--stage2-recipe",
+            "photometry_catalog_v1",
+        ]
+    )
+
+    assert path_args.stage2_recipe == "photometry_catalog_v1"
+    assert field_args.stage2_recipe == "photometry_catalog_v1"
+    assert field_args.stage3_policies is None
 
 
 def test_generic_done_with_circular_photometry_and_detection_off_is_mismatch():

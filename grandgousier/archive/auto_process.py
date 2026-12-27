@@ -63,6 +63,11 @@ from grandgousier.pipeline.runner import (
     _detection_quality_policy,
     run_field_pipeline,
 )
+from grandgousier.pipeline.recipe_contracts import (
+    STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1,
+    STAGE2_RECIPE_STAGE3_SCALE_V1,
+    SUPPORTED_STAGE2_RECIPES,
+)
 from grandgousier.calibration.photometric_policy import (
     ColorCalibrationPolicy,
     identity_scoped_reference_catalog_name,
@@ -363,6 +368,7 @@ def process_archive_path(
     *,
     root: str | Path,
     catalog_name: str | None = None,
+    stage2_recipe: str = STAGE2_RECIPE_STAGE3_SCALE_V1,
     execute: bool = False,
     instrument_profile: str = "auto",
     master_profile: str | Path | None = None,
@@ -451,6 +457,10 @@ def process_archive_path(
     psf_diagnostics_n_iterations: int = 3,
     psf_diagnostics_render_plots: bool = True,
     enable_aperture_stability_qc: bool = False,
+    skip_object_qc: bool = False,
+    skip_field_report: bool = False,
+    skip_target_resolution: bool = False,
+    skip_random_error_validation: bool = False,
     require_detection_support: bool | None = None,
     target_source_id: str | None = None,
     target_object_id: int | None = None,
@@ -535,6 +545,60 @@ def process_archive_path(
     from grandgousier.lightcurves.target import validate_target_coordinates
 
     validate_astrometric_centering_algorithm(astrometric_centering_algorithm)
+    if stage2_recipe not in SUPPORTED_STAGE2_RECIPES:
+        raise ValueError(
+            f"Unsupported Stage-2 recipe {stage2_recipe!r}; "
+            f"supported: {', '.join(SUPPORTED_STAGE2_RECIPES)}"
+        )
+    stage2_only_catalog_route = stage2_recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
+    if stage2_only_catalog_route:
+        if catalog_name is None or not str(catalog_name).strip():
+            raise ValueError(
+                "photometry_catalog_v1 requires an explicit registered --catalog-name; "
+                "automatic Gaia acquisition is disabled"
+            )
+        if allow_empty_catalog:
+            raise ValueError(
+                "photometry_catalog_v1 requires a non-empty registered catalog; "
+                "--allow-empty-catalog is not permitted"
+            )
+        # The recipe is an explicit frozen route.  Do not let generic
+        # process-archive defaults re-enable excluded callbacks.
+        photometry_estimator = "adaptive_ellipse"
+        aperture_correction_plane_policy = "evidence"
+        exclude_bad_pre_qc_frames = True
+        working_catalog_mag_limit = 19.0
+        max_working_sources_per_frame = 2000
+        catalog_edge_margin_pix = 20.0
+        ensemble_min_ref_stars_per_frame = 20
+        skip_aperture_correction = False
+        enable_detection_branch = False
+        enable_psf_field_diagnostics = False
+        enable_photometric_frame_qc = False
+        require_detection_support = False
+        enable_color_calibration = False
+        enable_aperture_stability_qc = False
+        skip_object_qc = True
+        target_max_sep_arcsec = -1.0
+        target_source_id = None
+        target_object_id = None
+        target_ra_deg = None
+        target_dec_deg = None
+        export_target_light_curve = False
+        export_candidate_light_curves = False
+        export_candidate_plots = False
+        enable_intrinsic_variability_candidates = False
+        enable_low_amplitude_intrinsic_candidates = False
+        exclude_candidates_from_ensemble = False
+        candidate_ensemble_max_iterations = 1
+        candidate_ensemble_until_converged = False
+        skip_field_report = True
+        skip_target_resolution = True
+        skip_random_error_validation = True
+        make_light_curve_summary = False
+        enable_spatial_ensemble = False
+        random_error_model = PHYSICAL_APERTURE_ERROR_MODEL
+
     validate_target_coordinates(target_ra_deg, target_dec_deg)
     automatic_gaia_catalog = catalog_name is None
     source_detection_requested = (
@@ -1203,6 +1267,7 @@ def process_archive_path(
             config = FieldPipelineConfig(
                 catalog_name=effective_catalog_name,
                 calibration_prefix=prefix,
+                stage2_recipe=stage2_recipe,
                 series_id=int(series["series_id"]),
                 frame_ids=frame_ids_by_series_id.get(int(series["series_id"]), []),
                 out_dir=series_out_dir,
@@ -1364,6 +1429,10 @@ def process_archive_path(
                 field_report_low_amplitude_min_mad_over_mag_err=field_report_low_amplitude_min_mad_over_mag_err,
                 field_report_low_amplitude_min_robust_peak_to_peak=field_report_low_amplitude_min_robust_peak_to_peak,
                 skip_aperture_stability_qc=not enable_aperture_stability_qc,
+                skip_object_qc=skip_object_qc,
+                skip_field_report=skip_field_report,
+                skip_target_resolution=skip_target_resolution,
+                skip_random_error_validation=skip_random_error_validation,
                 exclude_bad_pre_qc_frames=exclude_bad_pre_qc_frames,
                 working_catalog_mag_limit=working_catalog_mag_limit,
                 max_working_sources_per_frame=max_working_sources_per_frame,
@@ -1397,6 +1466,8 @@ def process_archive_path(
                     "auto_catalog_mag_limit": (
                         auto_catalog_mag_limit if automatic_gaia_catalog else None
                     ),
+                    "stage2_recipe": stage2_recipe,
+                    "make_light_curve_summary": bool(make_light_curve_summary),
                     "working_catalog_mag_limit": working_catalog_mag_limit,
                     "max_working_sources_per_frame": max_working_sources_per_frame,
                     "catalog_edge_margin_pix": catalog_edge_margin_pix,
@@ -1407,6 +1478,7 @@ def process_archive_path(
                     "psf_diagnostics_cutout_radius_pix": psf_diagnostics_cutout_radius_pix,
                     "psf_diagnostics_min_isolation_pix": psf_diagnostics_min_isolation_pix,
                     "enable_aperture_stability_qc": enable_aperture_stability_qc,
+                    "skip_object_qc": skip_object_qc,
                     "skip_aperture_correction": skip_aperture_correction,
                     "calibration_performance_diagnostics": calibration_performance_diagnostics,
                     "aperture_correction_reference_radius_pix": aperture_correction_reference_radius_pix,

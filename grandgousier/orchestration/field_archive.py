@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from sqlalchemy import text
 
@@ -22,6 +22,7 @@ from grandgousier.observing_day import (
 from grandgousier.pipeline.recipe_contracts import (
     MISSING_PROVENANCE,
     RECIPE_MISMATCH,
+    STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1,
     STAGE2_RECIPE_STAGE3_SCALE_V1,
     SUPPORTED_STAGE2_RECIPES,
     stage2_recipe_process_kwargs,
@@ -30,6 +31,7 @@ from grandgousier.pipeline.recipe_contracts import (
 
 FIELD_ARCHIVE_ALGORITHM = "field_archive_m8_v1"
 STAGE2_MIN_FRAMES_PER_SERIES = 10
+READY_STAGE2_STATUS = "READY_STAGE2"
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,8 @@ class ArchiveBatch:
     site_timezones: dict[str, str] = field(default_factory=dict)
     pipeline_run_ids: tuple[int, ...] = ()
     series_run_ids: tuple[dict[str, Any], ...] = ()
+    exact_paths: tuple[str, ...] = ()
+    source_directories: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         row = asdict(self)
@@ -80,6 +84,8 @@ class ArchiveBatch:
         row["site_timezones"] = dict(self.site_timezones)
         row["pipeline_run_ids"] = list(self.pipeline_run_ids)
         row["series_run_ids"] = [dict(value) for value in self.series_run_ids]
+        row["exact_paths"] = list(self.exact_paths)
+        row["source_directories"] = list(self.source_directories)
         return row
 
 
@@ -109,6 +115,7 @@ class FieldArchiveRunResult:
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     outputs: dict[str, str] = field(default_factory=dict)
+    operational_time_policy: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -121,6 +128,7 @@ class FieldArchiveRunResult:
             "execute": self.execute,
             "resume": self.resume,
             "stage2_recipe": self.stage2_recipe,
+            "operational_time_policy": self.operational_time_policy,
             "policies": [row.to_dict() for row in self.policies],
             "control_object_ids": self.control_object_ids,
             "observing_day_policy": self.observing_day_policy,
@@ -341,13 +349,33 @@ def run_field_archive_workflow(
     plot_max_points: int = 200,
     event_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> FieldArchiveRunResult:
-    if not policies:
-        raise ValueError("At least one explicit Stage-3 policy is required")
-    _validate_policy_inputs(policies)
     if stage2_recipe not in SUPPORTED_STAGE2_RECIPES:
         raise ValueError(
             f"Unsupported Stage-2 recipe {stage2_recipe!r}; supported: {', '.join(SUPPORTED_STAGE2_RECIPES)}"
         )
+    stage2_only_catalog_route = stage2_recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
+    if stage2_only_catalog_route and (
+        catalog_name is None or not str(catalog_name).strip()
+    ):
+        raise ValueError(
+            "photometry_catalog_v1 requires an explicit registered --catalog-name"
+        )
+    if stage2_only_catalog_route and policies:
+        raise ValueError("photometry_catalog_v1 does not accept Stage-3 policies")
+    if not policies and not stage2_only_catalog_route:
+        raise ValueError("At least one explicit Stage-3 policy is required")
+    if policies:
+        _validate_policy_inputs(policies)
+    readiness_min_points = (
+        min(policy.min_points_per_object for policy in policies)
+        if policies
+        else 1
+    )
+    readiness_min_common = (
+        min(policy.min_common_objects for policy in policies)
+        if policies
+        else 1
+    )
     day_policy = observing_day_policy or DEFAULT_OBSERVING_DAY_POLICY
     if not isinstance(day_policy, ObservingDayPolicy):
         day_policy = ObservingDayPolicy.from_mapping(day_policy)
@@ -368,6 +396,7 @@ def run_field_archive_workflow(
         policies=list(policies),
         control_object_ids=sorted({int(v) for v in control_object_ids}),
         observing_day_policy=day_policy.to_dict(),
+        operational_time_policy=day_policy.to_dict(),
     )
     from grandgousier.archive.auto_process import (
         DEFAULT_EXTENSIONS,
@@ -420,9 +449,10 @@ def run_field_archive_workflow(
                 session,
                 field_id=int(field_id),
                 catalog_name=str(catalog_name),
-                min_points_per_object=min(policy.min_points_per_object for policy in policies),
-                min_common_objects=min(policy.min_common_objects for policy in policies),
+                min_points_per_object=readiness_min_points,
+                min_common_objects=readiness_min_common,
                 required_stage2_recipe=stage2_recipe,
+                allow_stage2_ready=stage2_only_catalog_route,
             )
             result.stage2_recipe_readiness = _recipe_readiness_rows(current_plan.series)
             ready_by_series = {row.series_id: row for row in current_plan.series}
@@ -478,6 +508,8 @@ def run_field_archive_workflow(
                         site_timezones=dict(item["site_timezones"]),
                         pipeline_run_ids=batch_pipeline_run_ids,
                         series_run_ids=batch_series_run_ids,
+                        exact_paths=tuple(item["paths"]),
+                        source_directories=tuple(item["relative_parents"]),
                     )
                 )
             result.batches = [row.to_dict() for row in batches]
@@ -560,7 +592,11 @@ def run_field_archive_workflow(
                 archive_result = process_archive_path(
                     session,
                     root=str(root),
-                    catalog_name=field_archive_stage2_catalog_name(catalog_name),
+                    catalog_name=(
+                        str(catalog_name)
+                        if stage2_only_catalog_route
+                        else field_archive_stage2_catalog_name(catalog_name)
+                    ),
                     execute=True,
                     instrument_profile=instrument_profile,
                     recursive=False,
@@ -654,15 +690,16 @@ def run_field_archive_workflow(
                 )
 
         # Re-plan after every requested Stage-2 batch.  This selects the same newest
-        # immutable SCIENCE generations that M0/M1 use downstream.
+        # immutable SCIENCE generations used by downstream consumers.
         with Session() as session:
             all_plan = build_interseries_plan(
                 session,
                 field_id=int(field_id),
                 catalog_name=str(catalog_name),
-                min_points_per_object=min(policy.min_points_per_object for policy in policies),
-                min_common_objects=min(policy.min_common_objects for policy in policies),
+                min_points_per_object=readiness_min_points,
+                min_common_objects=readiness_min_common,
                 required_stage2_recipe=stage2_recipe,
+                allow_stage2_ready=stage2_only_catalog_route,
             )
             result.stage2_recipe_readiness = _recipe_readiness_rows(all_plan.series)
             candidate_by_series = {row.series_id: row for row in all_plan.series}
@@ -704,6 +741,9 @@ def run_field_archive_workflow(
                     status="FAILED_CATALOG_IDENTITY",
                     error=f"Catalog identity audit failed: {audit.status}",
                 )
+
+        if stage2_only_catalog_route:
+            return _finish(result, out, status=READY_STAGE2_STATUS)
 
         generation_ids: list[int] = []
         for policy in policies:
@@ -993,7 +1033,41 @@ def _group_detected_by_parent(
                 "max_series_like_group_files": max(series_like_counts.values(), default=0),
             }
         )
+        return {
+            "path": str(root),
+            "relative_path": relative_path,
+            "observation_date": observation_date,
+            "observation_dates": [observation_date] if observation_date else [],
+            "date_ambiguous": observation_date is None,
+            "date_problem": "DATE-OBS is missing; local operational date cannot be determined"
+            if observation_date is None
+            else None,
+            "paths": paths,
+            "source_directories": source_directories,
+            "object_names": sorted({str(row.object_name) for row in rows if getattr(row, "object_name", None)}),
+            "filters": sorted({str(row.filter_name) for row in rows if getattr(row, "filter_name", None)}),
+            "max_series_like_group_files": max(series_like_counts.values(), default=0),
+        }
+
+    result = [
+        batch_item(rows, observation_date, observation_date)
+        for observation_date, rows in sorted(by_date.items())
+    ]
+    result.extend(
+        batch_item(rows, None, _relative_or_self(parent, root))
+        for parent, rows in sorted(undated_by_parent.items(), key=lambda item: str(item[0]).casefold())
+    )
     return result
+
+
+def _group_detected_by_parent(
+    root: Path,
+    detected: Sequence[Any],
+    **policy_options: Any,
+) -> list[dict[str, Any]]:
+    """Backward-compatible private alias for operational-date grouping."""
+
+    return _group_detected_by_operational_date(root, detected, **policy_options)
 
 
 def _inspect_batch_db_state(
@@ -1249,6 +1323,8 @@ def _excluded_batch(item: dict[str, Any], reason: str) -> ArchiveBatch:
         parents=tuple(item["parents"]),
         relative_parents=tuple(item["relative_parents"]),
         site_timezones=dict(item["site_timezones"]),
+        exact_paths=tuple(item["paths"]),
+        source_directories=tuple(item["relative_parents"]),
     )
 
 
@@ -1356,6 +1432,10 @@ def _finish(
 
 
 def _write_reports(result: FieldArchiveRunResult, out: Path) -> None:
+    if result.stage2_recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1:
+        _write_stage2_route_reports(result, out)
+        return
+
     out.mkdir(parents=True, exist_ok=True)
     json_path = out / "final_report.json"
     batches_path = out / "batches.csv"
@@ -1461,6 +1541,122 @@ def _write_reports(result: FieldArchiveRunResult, out: Path) -> None:
     _write_csv(frame_qc_path, frame_qc_rows)
     _write_csv(readiness_path, result.stage2_recipe_readiness)
     html_path.write_text(_render_html_report(result), encoding="utf-8")
+
+
+def _write_stage2_route_reports(result: FieldArchiveRunResult, out: Path) -> None:
+    """Write only compact Stage-2 route provenance, not the legacy report bundle."""
+
+    out.mkdir(parents=True, exist_ok=True)
+    manifest_path = out / "final_report.json"
+    readiness_path = out / "stage2_recipe_readiness.csv"
+    result.outputs = {
+        "final_report_json": str(manifest_path),
+        "stage2_recipe_readiness_csv": str(readiness_path),
+    }
+
+    pipeline_rows = [
+        pipeline
+        for run in result.stage2_runs
+        for pipeline in (run.get("pipeline_results") or [])
+        if isinstance(pipeline, dict)
+    ]
+    batch_manifest_refs = []
+    for run in result.stage2_runs:
+        if not isinstance(run, dict):
+            continue
+        manifest = run.get("manifest_path")
+        if manifest:
+            batch_manifest_refs.append(
+                {
+                    "batch_relative_path": run.get("batch_relative_path"),
+                    "batch_date": run.get("batch_date"),
+                    "status": run.get("status"),
+                    "manifest_path": manifest,
+                }
+            )
+
+    def status_counts(rows: Sequence[dict[str, Any]], key: str) -> dict[str, int]:
+        counts: dict[str, int] = defaultdict(int)
+        for row in rows:
+            counts[str(row.get(key) or "UNKNOWN")] += 1
+        return dict(sorted(counts.items()))
+
+    readiness_status_counts = status_counts(result.stage2_recipe_readiness, "stage3_status")
+    recipe_counts = status_counts(result.stage2_recipe_readiness, "recipe_compatibility")
+    compact_manifest = {
+        "algorithm": result.algorithm,
+        "version": result.version,
+        "status": result.status,
+        "scope": {
+            "field_id": result.field_id,
+            "catalog_name": result.catalog_name,
+            "processed_root": result.processed_root,
+            "execute": result.execute,
+            "resume": result.resume,
+        },
+        "method": {
+            "route": "photometry_catalog_v1_stage2_only",
+            "stage2_recipe": result.stage2_recipe,
+            "stage3": "NOT_REQUESTED",
+            "m5": "NOT_REQUESTED",
+        },
+        "counts": {
+            "batches": len(result.batches),
+            "stage2_runs": len(result.stage2_runs),
+            "processed_series": sum(
+                len(run.get("processed_series_ids") or [])
+                for run in result.stage2_runs
+                if isinstance(run, dict)
+            ),
+            "pipeline_results": len(pipeline_rows),
+            "science_verifications": len(result.science_verifications),
+            "recipe_readiness_rows": len(result.stage2_recipe_readiness),
+            "warnings": len(result.warnings),
+            "errors": len(result.errors),
+        },
+        "status_counts": {
+            "batches": status_counts(result.batches, "db_status"),
+            "stage2_runs": status_counts(result.stage2_runs, "status"),
+            "pipeline_results": status_counts(pipeline_rows, "status"),
+            "science_verifications": status_counts(result.science_verifications, "status"),
+        },
+        "readiness": {
+            "path": str(readiness_path),
+            "status_counts": readiness_status_counts,
+            "recipe_compatibility_counts": recipe_counts,
+        },
+        "provenance": {
+            "stage2_batch_manifests": batch_manifest_refs,
+            "pipeline_run_ids": sorted(
+                {
+                    int(row["pipeline_run_id"])
+                    for row in pipeline_rows
+                    if row.get("pipeline_run_id") is not None
+                }
+            ),
+            "science_verification_series_ids": sorted(
+                {
+                    int(row["series_id"])
+                    for row in result.science_verifications
+                    if row.get("series_id") is not None
+                }
+            ),
+            "catalog_identity_status": (
+                result.catalog_identity.get("status")
+                if isinstance(result.catalog_identity, dict)
+                else None
+            ),
+            "operational_time_policy": result.operational_time_policy,
+        },
+        "warnings": list(result.warnings),
+        "errors": list(result.errors),
+        "outputs": dict(result.outputs),
+    }
+    manifest_path.write_text(
+        json.dumps(compact_manifest, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    _write_csv(readiness_path, result.stage2_recipe_readiness)
 
 
 def _write_csv(path: Path, rows: Sequence[dict[str, Any]]) -> None:

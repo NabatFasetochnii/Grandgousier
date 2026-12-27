@@ -18,6 +18,7 @@ dependencies = [
     "pydantic>=2.5",
     "pydantic-settings>=2.1",
     "PyYAML>=6.0",
+    "tzdata>=2024.1",
     "tqdm>=4.66",
     "matplotlib>=3.8",
     "certifi>=2024.2.2",

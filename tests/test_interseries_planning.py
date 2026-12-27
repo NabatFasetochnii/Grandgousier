@@ -481,6 +481,66 @@ def test_required_stage2_recipe_excludes_incompatible_series_from_ready_graph() 
     assert plan.status == "NEED_MORE_READY_SERIES"
 
 
+def test_generic_plan_requires_explicit_opt_in_for_stage2_only_readiness(monkeypatch) -> None:
+    import grandgousier.interseries.planning as planning
+    from grandgousier.pipeline.recipe_contracts import (
+        READY_STAGE2_RECIPE,
+        Stage2RecipeCompatibility,
+    )
+
+    monkeypatch.setattr(
+        planning,
+        "_resolve_field",
+        lambda *_args, **_kwargs: (7, "TEST_FIELD"),
+    )
+    monkeypatch.setattr(
+        planning,
+        "_load_series_candidates",
+        lambda *_args, **_kwargs: [_science_head(1, 101)],
+    )
+    monkeypatch.setattr(
+        planning,
+        "_load_science_stats",
+        lambda *_args, **_kwargs: {
+            101: {
+                "n_science_points": 50,
+                "n_science_frames": 10,
+                "n_objects": 5,
+            }
+        },
+    )
+    monkeypatch.setattr(
+        planning,
+        "_load_object_point_counts",
+        lambda *_args, **_kwargs: {101: {object_id: 10 for object_id in range(1, 6)}},
+    )
+    monkeypatch.setattr(
+        planning,
+        "assess_stage2_recipe_json",
+        lambda *_args, **_kwargs: Stage2RecipeCompatibility(
+            required_recipe="photometry_catalog_v1",
+            status=READY_STAGE2_RECIPE,
+        ),
+    )
+
+    generic = planning.build_interseries_plan(
+        object(),
+        field_id=7,
+        required_stage2_recipe="photometry_catalog_v1",
+    )
+    assert generic.series[0].status == READY_STAGE2_RECIPE
+    assert generic.n_ready_series == 0
+
+    explicit_route = planning.build_interseries_plan(
+        object(),
+        field_id=7,
+        required_stage2_recipe="photometry_catalog_v1",
+        allow_stage2_ready=True,
+    )
+    assert explicit_route.series[0].status == "READY"
+    assert explicit_route.n_ready_series == 1
+
+
 def test_one_alias_head_per_series_is_selected() -> None:
     from grandgousier.interseries.planning import _load_series_candidates
 

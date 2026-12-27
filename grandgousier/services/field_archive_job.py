@@ -55,7 +55,7 @@ class FieldArchiveJobResult:
 
 def _map_workflow_status(workflow: FieldArchiveRunResult) -> str:
     status = workflow.status
-    if status == "READY":
+    if status in {"READY", "READY_STAGE2"}:
         return "READY_WITH_WARNINGS" if workflow.warnings else "READY"
     if status in {"PLAN", "PLANNED"}:
         return "PLANNED"

@@ -1579,6 +1579,13 @@ def build_parser() -> argparse.ArgumentParser:
             "When omitted, execution uses the automatic Gaia DR3 working catalog."
         ),
     )
+    p_process_path.add_argument(
+        "--stage2-recipe",
+        choices=("stage3_scale_v1", "photometry_catalog_v1"),
+        default="stage3_scale_v1",
+        help="Stage-2 recipe; photometry_catalog_v1 requires an explicit registered catalog and stops after Stage 2",
+    )
+    )
     p_process_path.add_argument("--execute", action="store_true", help="Write to DB and run pipelines; omitted means plan-only")
     p_process_path.add_argument("--plan-only", action="store_true", help="Alias for the default non-writing planning mode")
     p_process_path.add_argument("--instrument-profile", default="auto", choices=("auto", "MASTER", "RoboPhot"), help="Profile detection mode")
@@ -1846,9 +1853,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_field_archive.add_argument("--no-resume", dest="resume", action="store_false", help="Refuse already-indexed or incomplete batches")
     p_field_archive.add_argument(
         "--stage2-recipe",
-        choices=("stage3_scale_v1",),
+        choices=("stage3_scale_v1", "photometry_catalog_v1"),
         default=None,
-        help="Frozen Stage-2 scientific recipe; default stage3_scale_v1 after source merging",
+        help="Frozen Stage-2 scientific recipe; photometry_catalog_v1 requires an explicit catalog and stops after Stage 2",
     )
     p_field_archive.add_argument(
         "--stage3-policy",
@@ -1860,6 +1867,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_field_archive.add_argument("--control-object-id", dest="control_object_ids", action="append", type=int, default=None, help="M5 control object; may be repeated")
     p_field_archive.add_argument("--exclude-date", dest="exclude_dates", action="append", default=None, help="Observing date YYYY-MM-DD to skip explicitly; may be repeated")
     p_field_archive.add_argument("--include-date", dest="include_dates", action="append", default=None, help="Optional allow-list date YYYY-MM-DD; may be repeated")
+    p_field_archive.add_argument(
+        "--default-timezone", default=None,
+        help="Explicit IANA timezone fallback for missing or unmapped frame sites",
+    )
     p_field_archive.add_argument("--out-root", default=None, help="Consolidated report/output directory; default reports/field_archive")
     p_field_archive.add_argument("--plot-max-points", type=int, default=None, help="M5 control plot hard cap per filter; default 200")
     p_field_archive.add_argument("--no-preflight", action="store_true", help="Skip service readiness checks; intended only for controlled diagnostics/tests")
@@ -6411,6 +6422,7 @@ def cmd_process_field_archive(args: argparse.Namespace) -> int:
         "include_dates": args.include_dates,
         "out_root": args.out_root,
         "plot_max_points": args.plot_max_points,
+        "default_timezone": getattr(args, "default_timezone", None),
     }
     try:
         overrides["observing_day_policy"] = _observing_day_policy_from_sources(
@@ -6528,6 +6540,7 @@ def cmd_process_archive_path(args: argparse.Namespace) -> int:
             session,
             root=args.path,
             catalog_name=args.catalog_name,
+            stage2_recipe=args.stage2_recipe,
             execute=bool(args.execute),
             instrument_profile=args.instrument_profile,
             master_profile=args.master_profile,

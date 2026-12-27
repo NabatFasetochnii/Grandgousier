@@ -11,10 +11,12 @@ from grandgousier.config import field_archive_mapping, observing_days_mapping, r
 from grandgousier.observing_day import ObservingDayPolicy
 
 from grandgousier.orchestration.field_archive import (
+    STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1,
     STAGE2_RECIPE_STAGE3_SCALE_V1,
     Stage3Policy,
     parse_stage3_policy,
 )
+from grandgousier.pipeline.recipe_contracts import SUPPORTED_STAGE2_RECIPES
 from grandgousier.settings import get_settings
 
 _FIELD_ARCHIVE_ENV_PREFIX = "GRANDGOUSIER_FIELD_ARCHIVE_"
@@ -184,10 +186,23 @@ class FieldArchiveJobConfig:
             raise ValueError("processed_root is required")
         if int(self.field_id) < 1:
             raise ValueError("field_id must be positive")
-        if not str(self.catalog_name).strip():
+        if self.catalog_name is None or not str(self.catalog_name).strip():
             raise ValueError("catalog_name is required")
-        if not self.stage3_policies:
+        if self.stage2_recipe not in SUPPORTED_STAGE2_RECIPES:
+            raise ValueError(
+                f"Unsupported Stage-2 recipe {self.stage2_recipe!r}; "
+                f"supported: {', '.join(SUPPORTED_STAGE2_RECIPES)}"
+            )
+        if (
+            not self.stage3_policies
+            and self.stage2_recipe != STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
+        ):
             raise ValueError("At least one Stage-3 policy is required")
+        if (
+            self.stage3_policies
+            and self.stage2_recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
+        ):
+            raise ValueError("photometry_catalog_v1 does not accept Stage-3 policies")
         if int(self.plot_max_points) < 1:
             raise ValueError("plot_max_points must be >= 1")
         profile = str(self.instrument_profile).strip()
@@ -226,8 +241,12 @@ class FieldArchiveJobConfig:
             if "observing_day_policy" not in overrides and overrides.get("observing_days") is not None:
                 merged["observing_day_policy"] = overrides["observing_days"]
 
+        stage2_recipe = str(merged.get("stage2_recipe") or STAGE2_RECIPE_STAGE3_SCALE_V1)
+        required_keys = ["processed_root", "field_id", "catalog_name"]
+        if stage2_recipe != STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1:
+            required_keys.append("stage3_policies")
         missing = []
-        for key in ("processed_root", "field_id", "catalog_name", "stage3_policies"):
+        for key in required_keys:
             value = merged.get(key)
             if value is None or value == "" or value == () or value == []:
                 missing.append(key)
@@ -248,12 +267,12 @@ class FieldArchiveJobConfig:
             processed_root=str(merged["processed_root"]),
             field_id=int(merged["field_id"]),
             catalog_name=str(merged["catalog_name"]),
-            stage3_policies=_parse_policies(merged["stage3_policies"]),
+            stage3_policies=_parse_policies(merged.get("stage3_policies", ())),
             control_object_ids=_parse_int_list(merged.get("control_object_ids"), name="control_object_ids"),
             execute=_parse_bool(merged.get("execute", False), name="execute"),
             resume=_parse_bool(merged.get("resume", True), name="resume"),
             instrument_profile=str(merged.get("instrument_profile") or "MASTER"),
-            stage2_recipe=str(merged.get("stage2_recipe") or STAGE2_RECIPE_STAGE3_SCALE_V1),
+            stage2_recipe=stage2_recipe,
             exclude_dates=_parse_str_list(merged.get("exclude_dates")),
             include_dates=_parse_str_list(merged.get("include_dates")),
             out_root=str(merged.get("out_root") or "reports/field_archive"),

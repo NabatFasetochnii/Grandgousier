@@ -116,6 +116,10 @@ observing_days:
     KAO: Asia/Yekaterinburg
   default_timezone: null
 field_archive:
+  site_timezones:
+    SOUTH: Asia/Tashkent
+  local_day_boundary: "12:30"
+  default_timezone: UTC
   field_id: 33
   catalog_name: shared
   execute: false
