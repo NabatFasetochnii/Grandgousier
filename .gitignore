@@ -44,3 +44,16 @@ artifacts/context/*.md
 /MASTER.pdf
 /master_psql.txt
 /stage1_v25_plan_20260923_4e2daab_a1/
+# Share only the project skills; keep OpenCode runtime state private
+.opencode/*
+!.opencode/skills/
+.opencode/skills/*
+!.opencode/skills/grandgousier-implement/
+.opencode/skills/grandgousier-implement/*
+!.opencode/skills/grandgousier-implement/SKILL.md
+!.opencode/skills/grandgousier-review/
+.opencode/skills/grandgousier-review/*
+!.opencode/skills/grandgousier-review/SKILL.md
+!.opencode/skills/grandgousier-performance/
+.opencode/skills/grandgousier-performance/*
+!.opencode/skills/grandgousier-performance/SKILL.md
