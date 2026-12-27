@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from grandgousier.orchestration.field_archive import FieldArchiveRunResult, Stage3Policy
-from grandgousier.services.field_archive_job import run_field_archive_job
+from grandgousier.services.field_archive_job import _map_workflow_status, run_field_archive_job
 from grandgousier.services.readiness import ReadinessCheck, RuntimeReadinessResult
 from grandgousier.services.runtime import FieldArchiveJobConfig
 
@@ -60,6 +60,48 @@ def test_job_config_public_dict_redacts_database_url():
     assert payload["database_url"] == "<configured>"
     assert "secret" not in json.dumps(payload)
     assert len(config.fingerprint()) == 64
+
+
+def test_stage2_only_job_config_does_not_require_stage3_policies():
+    config = FieldArchiveJobConfig.from_sources(
+        overrides={
+            "processed_root": "processed",
+            "field_id": 33,
+            "catalog_name": "registered_catalog",
+            "stage2_recipe": "photometry_catalog_v1",
+        }
+    )
+
+    assert config.stage2_recipe == "photometry_catalog_v1"
+    assert config.stage3_policies == ()
+    assert config.workflow_kwargs()["policies"] == ()
+
+
+def test_stage2_only_job_config_rejects_stage3_policies():
+    with pytest.raises(ValueError, match="does not accept Stage-3 policies"):
+        FieldArchiveJobConfig(
+            processed_root="processed",
+            field_id=33,
+            catalog_name="registered_catalog",
+            stage2_recipe="photometry_catalog_v1",
+            stage3_policies=(Stage3Policy("V", 20),),
+        )
+
+
+def test_stage2_only_workflow_status_maps_to_public_ready():
+    workflow = FieldArchiveRunResult(
+        field_id=33,
+        processed_root="processed",
+        catalog_name="registered_catalog",
+        execute=True,
+        resume=True,
+        stage2_recipe="photometry_catalog_v1",
+        policies=[],
+        control_object_ids=[],
+        status="READY_STAGE2",
+    )
+
+    assert _map_workflow_status(workflow) == "READY"
 
 
 def test_run_field_archive_job_wraps_existing_m8_and_writes_artifacts(monkeypatch, tmp_path: Path):
@@ -209,8 +251,10 @@ def test_cli_process_field_archive_forwards_to_service(monkeypatch, tmp_path: Pa
         "--field-id", "33",
         "--catalog-name", "shared_catalog",
         "--stage3-policy", "V:15:76",
+        "--default-timezone", "Europe/Moscow",
     ])
     assert code == 0
     assert seen["config"].field_id == 33
     assert seen["config"].stage3_policies[0].reference_series_id == 76
+    assert seen["config"].default_timezone == "Europe/Moscow"
     assert "Field-archive job" in capsys.readouterr().out

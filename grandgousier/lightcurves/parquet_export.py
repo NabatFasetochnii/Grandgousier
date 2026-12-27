@@ -7,23 +7,51 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Iterable
-from datetime import UTC, date, datetime, timedelta
+from collections.abc import Iterable, Mapping
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
 
+from grandgousier.observing_time import (
+    DEFAULT_LOCAL_DAY_BOUNDARY,
+    OperationalTimePolicy,
+)
+
 SCHEMA_VERSION = "1.0"
-OBSERVING_NIGHT_DEFINITION = "date(DATE-OBS_UTC - 12 hours); DATE-OBS is UTC"
+OBSERVING_NIGHT_DEFINITION = (
+    "Local operational date from DATE-OBS interpreted as UTC and converted with each frame's "
+    "site IANA timezone; the local boundary defaults to 12:00; missing or unmapped sites "
+    "require an explicit default timezone"
+)
 
 
-def observing_night(value: datetime | str | None) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value)
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return (value.astimezone(UTC) - timedelta(hours=12)).date().isoformat()
+def observing_night(
+    value: datetime | str | None,
+    *,
+    site: str | None = None,
+    site_timezones: Mapping[str, str] | None = None,
+    default_timezone: str | None = None,
+    local_day_boundary: str | time = DEFAULT_LOCAL_DAY_BOUNDARY,
+) -> str | None:
+    policy = OperationalTimePolicy(
+        site_timezones=site_timezones,
+        default_timezone=default_timezone,
+        local_day_boundary=local_day_boundary,
+    )
+    result = policy.operational_date(value, site=site)
+    return result.isoformat() if result is not None else None
+
+
+def _observing_time_metadata(policy: OperationalTimePolicy) -> dict[str, Any]:
+    resolved = policy.to_dict()
+    return {
+        "observing_night_definition": (
+            "local civil date of DATE-OBS UTC converted with the frame site's IANA ZoneInfo "
+            f"timezone, with local boundary {resolved['local_day_boundary']} "
+            "(default 12:00); explicit default timezone is required for missing/unmapped sites"
+        ),
+        "observing_time_policy": resolved,
+    }
 
 
 def _json_default(value: Any) -> Any:
@@ -296,8 +324,25 @@ def export_parquet_product(
         raise
 
 
-def export_series(session, series_ids: list[int], out: str | Path, *, logical_db_id: str, calibration_version_id: int | None = None, interseries_generation_id: int | None = None, batch_size: int = 4096) -> dict[str, Any]:
+def export_series(
+    session,
+    series_ids: list[int],
+    out: str | Path,
+    *,
+    logical_db_id: str,
+    calibration_version_id: int | None = None,
+    interseries_generation_id: int | None = None,
+    batch_size: int = 4096,
+    site_timezones: Mapping[str, str] | None = None,
+    default_timezone: str | None = None,
+    local_day_boundary: str | time = DEFAULT_LOCAL_DAY_BOUNDARY,
+) -> dict[str, Any]:
     """Run export inside a PostgreSQL READ ONLY transaction; no ORM-wide materialization."""
+    time_policy = OperationalTimePolicy(
+        site_timezones=site_timezones,
+        default_timezone=default_timezone,
+        local_day_boundary=local_day_boundary,
+    )
     from sqlalchemy import func, select
     from sqlalchemy.dialects.postgresql import aggregate_order_by
 
@@ -409,9 +454,11 @@ def export_series(session, series_ids: list[int], out: str | Path, *, logical_db
         for uid, frame, observation_uid, identity_scheme, native_identity, aggregated_qc in session.execute(stmt).yield_per(batch_size):
             dt = frame.date_obs
             raw_qc = aggregated_qc or []
+            observing_date = time_policy.operational_date(dt, site=frame.site)
             yield {"series_uid": uid, "observation_uid": observation_uid, "frame_uid": frame.frame_uid,
                 "identity_scheme": identity_scheme, "native_identity": native_identity,
-                "date_obs": dt, "observing_night": observing_night(dt), "filter_name": frame.filter_name, "instrument": frame.instrument,
+                "date_obs": dt, "observing_night": observing_date.isoformat() if observing_date else None,
+                "filter_name": frame.filter_name, "instrument": frame.instrument,
                 "site": frame.site, "tube": frame.tube, "camera": frame.camera, "exptime": frame.exptime,
                 "frame_quality_flags_json": json.dumps(frame.quality_flags or {}, sort_keys=True, default=_json_default),
                 "frame_qc_json": json.dumps({"processing_status": getattr(frame.processing_status, "value", frame.processing_status),
@@ -434,7 +481,7 @@ def export_series(session, series_ids: list[int], out: str | Path, *, logical_db
     def photometry_iterator():
         stmt = select(Object.object_uid, Observation.observation_uid, Frame.frame_uid,
             Observation.identity_scheme, Observation.native_identity, FieldSeries.series_uid, SciencePhotometry,
-            Measurement, CalibrationVersion.name, Frame.date_obs, Frame.quality_flags).join(Measurement, Measurement.measurement_id == SciencePhotometry.base_measurement_id).join(Object, Object.object_id == Measurement.object_id).join(Frame, Frame.frame_id == Measurement.frame_id).join(CalibrationVersion, CalibrationVersion.calibration_version_id == SciencePhotometry.calibration_version_id).join(FieldSeriesFrame, FieldSeriesFrame.frame_id == Frame.frame_id).join(FieldSeries, FieldSeries.series_id == FieldSeriesFrame.series_id).where(SciencePhotometry.calibration_version_id.in_(cv_ids)).order_by(FieldSeries.series_id, Measurement.measurement_id)
+            Measurement, CalibrationVersion.name, Frame.date_obs, Frame.quality_flags, Frame.site).join(Measurement, Measurement.measurement_id == SciencePhotometry.base_measurement_id).join(Object, Object.object_id == Measurement.object_id).join(Frame, Frame.frame_id == Measurement.frame_id).join(CalibrationVersion, CalibrationVersion.calibration_version_id == SciencePhotometry.calibration_version_id).join(FieldSeriesFrame, FieldSeriesFrame.frame_id == Frame.frame_id).join(FieldSeries, FieldSeries.series_id == FieldSeriesFrame.series_id).where(SciencePhotometry.calibration_version_id.in_(cv_ids)).order_by(FieldSeries.series_id, Measurement.measurement_id)
         stmt = stmt.where(CalibrationVersion.series_id == FieldSeries.series_id).outerjoin(Observation, Observation.observation_id == Frame.observation_id)
         from grandgousier.calibration.photometric_frame_qc import BAD_FRAME_REJECT_FLAG
         from grandgousier.lightcurves.product import light_curve_reject_flags
@@ -465,7 +512,7 @@ def export_series(session, series_ids: list[int], out: str | Path, *, logical_db
                     if key in qc_map:
                         raise ValueError(f"QC_AMBIGUOUS: multiple ObjectQc candidates for object={oid}, cv={cvid}")
                     qc_map[key] = flags or {}
-            for uid, obs_uid, frame_uid, identity_scheme, native_identity, series_uid, science, base, name, dt, frame_flags in chunk:
+            for uid, obs_uid, frame_uid, identity_scheme, native_identity, series_uid, science, base, name, dt, frame_flags, site in chunk:
                 qc = qc_map.get((int(base.object_id), int(science.calibration_version_id)), {})
                 sid = series_by_cv[science.calibration_version_id]
                 cv = selected[sid]
@@ -501,7 +548,11 @@ def export_series(session, series_ids: list[int], out: str | Path, *, logical_db
                     "object_qc_flags_json": json.dumps(qc, sort_keys=True, default=_json_default),
                     "quality_flags_json": json.dumps(derived["quality_flags"], sort_keys=True, default=_json_default),
                     "is_rejected": derived["is_rejected"], "reject_reasons_json": json.dumps(derived["reject_reasons"]),
-                    "observing_night": observing_night(dt), "calibration_name": name}
+                    "observing_night": (
+                        time_policy.operational_date(dt, site=site).isoformat()
+                        if dt is not None
+                        else None
+                    ), "calibration_name": name}
     def series_iterator():
         science_counts = dict(session.execute(select(
             SciencePhotometry.calibration_version_id, func.count(SciencePhotometry.base_measurement_id)
@@ -548,6 +599,7 @@ def export_series(session, series_ids: list[int], out: str | Path, *, logical_db
                  "qc_status": _series_qc_status(frame_counts, frames)}
     tables = {"sources.parquet": source_iterator(), "frames.parquet": frame_iterator(), "photometry.parquet": photometry_iterator(), "series.parquet": series_iterator()}
     return export_parquet_product(tables, out, metadata={"database_logical_id": logical_db_id, "series_uids": [s.series_uid for s, _ in series_rows],
+        **_observing_time_metadata(time_policy),
         "calibration_versions": {selected[sid].name: {"generation": selected[sid].generation_no,
             "definition_fingerprint": selected[sid].definition_fingerprint_sha256, "input_fingerprint": selected[sid].input_fingerprint_sha256,
             "provenance_fingerprint": selected[sid].provenance_fingerprint_sha256} for sid in series_ids}}, batch_size=batch_size)

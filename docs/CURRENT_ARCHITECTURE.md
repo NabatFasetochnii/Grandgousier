@@ -1,4 +1,16 @@
 # Grandgousier — текущая и одобренная целевая архитектура
+## 2026-12-26 Explicit registered-catalog Stage-2 route — implemented; server validation open
+- Run the catalog-first route with the existing field command:
+  ```powershell
+  python -m grandgousier.cli --database-url $env:GRANDGOUSIER_DATABASE_URL `
+    process-field-archive --processed-root C:\path\to\processed `
+    --field-id <FIELD_ID> --catalog-name <REGISTERED_CATALOG> `
+    --stage2-recipe photometry_catalog_v1 --execute --resume
+  ```
+- `photometry_catalog_v1` requires a non-empty registered catalog and never falls back to Gaia or another network acquisition. Stage-3 policies are not accepted; `--resume` skips READY batches and explicitly resumes incomplete Stage-2 work.
+- This route measures and publishes Stage-2 BASE/SCIENCE products, then stops with workflow status `READY_STAGE2`; it does not run Stage 3/M0, M5, candidate/object diagnostics, or per-series light-curve-summary JSON. Its output is limited to a compact route manifest and Stage-2 recipe-readiness provenance. Parquet Stage-3/global fields remain null/`NOT_REQUESTED` without an explicit immutable M4 generation.
+- No live database, server, network, archive, or real-data execution has been performed for this route here. Server readiness, archive completeness, and scientific acceptance remain **UNVERIFIED**; local focused tests and static checks do not change that boundary.
+
 - Gaia acquisition is field-major: finalize the pending series first, then use one transient runtime catalog per field across its series. Promote only selected/used DR3 identities into canonical `gaia_dr3`, with compact acquisition provenance rather than full catalog rows. Compatible persisted identity/match state can be reused offline, while reporting that new-source discovery was not run and without asserting complete coverage.
 - `gaia_wcs_com_v1` is an explicit recipe/fingerprint policy. Local COM refinement requires unique accepted evidence from the exact current detection/match runs; stale or ambiguous evidence falls back to an accepted frame shift and then WCS. Local refinement also requires complete neighbor evidence and sufficient padded-query margin for the neighbor guard.
 - Call reference providers only after selected identities are persisted; scope queries/imports to those sources, retain ensemble calibration as the documented fallback, and do not overwrite existing outputs.

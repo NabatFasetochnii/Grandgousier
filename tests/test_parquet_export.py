@@ -38,10 +38,42 @@ def _tables():
     }
 
 
-def test_utc_observing_night_uses_noon_boundary():
-    assert export.observing_night("2024-01-02T11:59:59Z") == "2024-01-01"
-    assert export.observing_night(datetime(2024, 1, 2, 12, tzinfo=UTC)) == "2024-01-02"
-    assert export.observing_night(None) is None
+def test_utc_observing_night_uses_explicit_default_timezone_noon_boundary():
+    assert export.observing_night(
+        "2024-01-02T11:59:59Z", default_timezone="UTC"
+    ) == "2024-01-01"
+    assert export.observing_night(
+        datetime(2024, 1, 2, 12, tzinfo=UTC), default_timezone="UTC"
+    ) == "2024-01-02"
+    assert export.observing_night(None, default_timezone="UTC") is None
+
+
+def test_parquet_observing_night_uses_site_zone_and_describes_iana_policy():
+    from grandgousier.observing_time import OperationalTimePolicy
+
+    assert export.observing_night("2024-01-02T06:59:59Z", site="KAO") == "2024-01-01"
+    assert export.observing_night("2024-01-02T07:00:00Z", site="KAO") == "2024-01-02"
+    policy = OperationalTimePolicy()
+    metadata = export._observing_time_metadata(policy)
+    assert metadata["observing_time_policy"]["site_timezones"]["KAO"] == "Asia/Yekaterinburg"
+    assert metadata["observing_time_policy"]["local_day_boundary"] == "12:00"
+    assert "IANA ZoneInfo" in metadata["observing_night_definition"]
+    assert "12:00" in metadata["observing_night_definition"]
+
+
+def test_export_science_parquet_cli_exposes_explicit_timezone_fallback():
+    from grandgousier.cli import build_parser
+
+    args = build_parser().parse_args(
+        [
+            "export-science-parquet",
+            "--database-url", "postgresql://example/db",
+            "--series-id", "1",
+            "--out", "C:/exports/product",
+            "--default-timezone", "Europe/Moscow",
+        ]
+    )
+    assert args.default_timezone == "Europe/Moscow"
 
 
 def test_parquet_rejects_orphaned_m4_before_filtering_to_requested_series():

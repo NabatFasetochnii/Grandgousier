@@ -29,6 +29,16 @@ from grandgousier.instruments.base import InstrumentProfile
 from grandgousier.io.archive_indexer import index_archive_paths
 
 
+def test_photometry_catalog_recipe_requires_explicit_catalog_before_archive_scan(tmp_path):
+    with pytest.raises(ValueError, match="requires an explicit registered"):
+        process_archive_path(
+            object(),
+            root=tmp_path,
+            stage2_recipe="photometry_catalog_v1",
+            catalog_name=None,
+        )
+
+
 class FakeQuery:
     def __init__(self, exists=False):
         self.exists = exists
@@ -1504,23 +1514,33 @@ def test_explicit_catalog_path_does_not_fetch_or_pass_working_catalog(monkeypatc
     observed = []
 
     def fake_pipeline(_session, config, **kwargs):
-        observed.append((config.catalog_name, kwargs))
-        return _fake_pipeline_result()
+        observed.append((config.catalog_name, config.skip_object_qc, kwargs))
+        result = _fake_pipeline_result()
+        result.calibration_names = {"science": "science_v"}
+        return result
 
     monkeypatch.setattr(auto_process_module, "run_field_pipeline", fake_pipeline)
+    monkeypatch.setattr(
+        auto_process_module,
+        "build_light_curve_summary",
+        lambda *_args, **_kwargs: pytest.fail(
+            "photometry_catalog_v1 must not build per-series light-curve summaries"
+        ),
+    )
     result = process_archive_path(
         FakeSession(),
         root=tmp_path,
         exact_paths=[source_path],
         series_ids=[1],
         catalog_name="named-reference",
+        stage2_recipe="photometry_catalog_v1",
         execute=True,
-        make_light_curve_summary=False,
     )
 
     assert result.catalog_name == "named-reference"
-    assert observed == [("named-reference", {})]
+    assert observed == [("named-reference", True, {})]
     assert result.catalog_results[0]["mode"] == "explicit_existing"
+    assert result.light_curve_summaries == []
 
 
 def test_auto_working_catalog_wcs_footprint_failure_skips_fetch_and_pipeline(

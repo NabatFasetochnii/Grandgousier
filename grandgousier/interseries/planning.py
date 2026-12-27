@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from grandgousier.pipeline.recipe_contracts import (
     MISSING_PROVENANCE,
-    READY_STAGE3_RECIPE,
+    READY_STAGE2_RECIPE,
     RECIPE_MISMATCH,
     assess_stage2_recipe_json,
 )
@@ -164,6 +164,7 @@ def build_interseries_plan(
     min_points_per_object: int = 5,
     min_common_objects: int = 20,
     required_stage2_recipe: str | None = None,
+    allow_stage2_ready: bool = False,
     science_calibration_version_ids: list[int] | None = None,
 ) -> InterseriesPlan:
     """Inspect whether one field is ready for Stage-3 inter-series calibration.
@@ -172,7 +173,9 @@ def build_interseries_plan(
     SCIENCE calibration-product alias heads (or validates an explicit head set),
     reports missing materialization explicitly, counts objects with enough epochs
     inside each series, and constructs a pairwise overlap graph. No offset is
-    estimated or persisted here.
+    estimated or persisted here. ``allow_stage2_ready`` is an explicit
+    Stage-2-only route opt-in; generic Stage-3 callers must leave it false so
+    ``READY_STAGE2_RECIPE`` products never enter a Stage-3-ready graph.
 
     Direct object-id overlap is safe when series resolve catalog sources through
     the same internal object identity.  Since 0.7.0.2 this identity is catalog-
@@ -253,7 +256,10 @@ def build_interseries_plan(
                     status = RECIPE_MISMATCH
                 elif compatibility.status == MISSING_PROVENANCE:
                     status = MISSING_PROVENANCE
-                elif compatibility.status != READY_STAGE3_RECIPE:
+                elif compatibility.status == READY_STAGE2_RECIPE:
+                    if not allow_stage2_ready:
+                        status = READY_STAGE2_RECIPE
+                elif not compatibility.ready:
                     raise ValueError(
                         f"Unsupported Stage-2 recipe compatibility status: {compatibility.status}"
                     )

@@ -54,6 +54,77 @@ def _config(**overrides) -> runner.FieldPipelineConfig:
     return runner.FieldPipelineConfig(**values)
 
 
+def test_stage2_only_boundary_skips_excluded_callbacks_but_keeps_ensemble(monkeypatch):
+    monkeypatch.setattr(runner, "_check_open_series_admission", lambda *_args: None)
+    monkeypatch.setattr(runner, "_emit_pipeline_log", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        runner,
+        "match_catalog_to_frames",
+        lambda *_args, **_kwargs: {"linked": 2},
+    )
+
+    excluded_callbacks = (
+        "compute_object_qc",
+        "compute_candidate_aperture_stability_qc",
+        "build_field_qc_report",
+        "annotate_candidate_axis_correlations",
+        "export_accepted_candidate_light_curves",
+    )
+    for callback_name in excluded_callbacks:
+        monkeypatch.setattr(
+            runner,
+            callback_name,
+            lambda *_args, _name=callback_name, **_kwargs: pytest.fail(
+                f"{_name} must not run on the photometry_catalog_v1 route"
+            ),
+        )
+
+    ensemble_calls = []
+
+    def fake_ensemble(*_args, **kwargs):
+        ensemble_calls.append(kwargs)
+        return SimpleNamespace(
+            target_calibration_version_id=1,
+            reference_object_ids=[101],
+            reference_candidates=1,
+            usable_reference_objects=1,
+            selected_frames=2,
+            frames_with_offsets=2,
+            calibrated=2,
+        )
+
+    monkeypatch.setattr(runner, "ensemble_calibrate_measurements", fake_ensemble)
+
+    result = runner.run_field_pipeline(
+        object(),
+        _config(
+            catalog_name="registered_catalog",
+            stage2_recipe="photometry_catalog_v1",
+            photometry_estimator="circular",
+            skip_catalog_frame_match=False,
+            skip_detection=True,
+            skip_detection_catalog_match=True,
+            skip_ensemble=False,
+            skip_object_qc=True,
+            skip_target_resolution=True,
+            skip_random_error_validation=True,
+            skip_field_report=True,
+            skip_aperture_stability_qc=True,
+            ensemble_min_ref_stars_per_frame=1,
+        ),
+    )
+
+    step_names = [step.step_name for step in result.steps]
+    assert "ensemble_calibrate" in step_names
+    assert "resolve_target_object" not in step_names
+    assert "validate_random_error_model" not in step_names
+    assert "field_qc_report" not in step_names
+    assert "aperture_stability_qc" not in step_names
+    assert "export_candidate_light_curves" not in step_names
+    assert len(ensemble_calls) == 1
+    assert result.status == "DONE"
+
+
 def _set_new_promotion_diagnostics(diagnostics_out, source_ids):
     if diagnostics_out is not None:
         diagnostics_out.update(

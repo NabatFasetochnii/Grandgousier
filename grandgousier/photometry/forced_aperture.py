@@ -17,6 +17,7 @@ from tqdm import tqdm
 
 from grandgousier.calibration.provenance import (
     IMMUTABLE_CALIBRATION_STATUSES,
+    calibration_product_fingerprints,
     prepare_calibration_version_for_write,
 )
 from grandgousier.astrometry.gaia_wcs_com import (
@@ -72,6 +73,8 @@ from grandgousier.identity.object import get_or_create_object_for_catalog_source
 
 
 FORCED_PHOTOMETRY_FAILURE_SAMPLE_LIMIT = 20
+FORCED_FRAME_LINK_FETCH_BATCH_SIZE = 512
+FORCED_DETECTION_FETCH_BATCH_SIZE = 2048
 
 
 @dataclass
@@ -101,6 +104,7 @@ class ForcedPhotometryResult:
     reuse_preflight_strategy: str = "OFF"
     existing_measurement_check_strategy: str = "OFF"
     reuse_fast_path: bool = False
+    reuse_preflight_reasons: list[str] = field(default_factory=list)
     diagnostics_read_strategy: str = "IN_MEMORY"
     persisted_diagnostics_reloaded: bool = False
     reused_frames: int = 0
@@ -264,6 +268,208 @@ def _timing_distribution(values: list[float]) -> dict[str, float]:
     }
 
 
+def _forced_calibration_parameters(
+    *,
+    aperture_radius_pix: float,
+    photometry_estimator: str,
+    astrometric_centering_algorithm: str,
+    astrometric_centering_policy: Mapping[str, Any],
+    adaptive_detection_algorithm: str,
+    adaptive_min_psf_snr: float,
+    adaptive_max_psf_sources_per_frame: int,
+    adaptive_psf_cutout_radius_pix: int,
+    adaptive_psf_min_isolation_pix: float,
+    adaptive_interpolation_neighbors: int,
+    adaptive_min_psf_references: int,
+    adaptive_aperture_fwhm_factor: float,
+    adaptive_max_axis_ratio: float,
+    adaptive_max_radius_scale: float,
+    adaptive_fallback_to_circular: bool,
+    psf_profile: str,
+    psf_moffat_beta: float,
+    psf_fit_radius_fwhm: float,
+    psf_min_fit_radius_pix: float,
+    psf_max_fit_radius_pix: float,
+    psf_centroid_search_radius_pix: float,
+    psf_centroid_grid_steps: int,
+    psf_residual_clip_sigma: float,
+    psf_residual_clip_iterations: int,
+    psf_fallback_to_adaptive: bool,
+    empirical_psf_algorithm: str | None,
+    empirical_psf_grid_size: int,
+    empirical_psf_stamp_radius_pix: int,
+    empirical_psf_reference_radius_pix: float,
+    empirical_psf_references_per_node: int,
+    empirical_psf_min_references_per_node: int,
+    empirical_psf_fallback_to_adaptive: bool,
+    annulus_inner_pix: float,
+    annulus_outer_pix: float,
+    zero_point: float,
+    saturation_level_adu: float | None,
+    catalog_name: str | None,
+    reuse_existing: bool,
+    force_recompute: bool,
+    random_error_model: str,
+    gain_e_per_adu: float | None,
+    read_noise_e: float | None,
+    background_estimator_variance_factor: float,
+    empirical_background_floor: bool,
+    fractional_flux_floor: float,
+    scintillation_enabled: bool,
+    scintillation_coefficient: float,
+    telescope_aperture_m: float | None,
+    site_altitude_m: float | None,
+) -> dict[str, Any]:
+    """Return the persisted content-defining BASE product parameters.
+
+    Keep this construction in one place so immutable-reuse preflight and fresh
+    generation creation use byte-for-byte equivalent logical parameters.
+    """
+
+    return {
+        "aperture_radius_pix": aperture_radius_pix,
+        "photometry_estimator": photometry_estimator,
+        "astrometric_centering_algorithm": astrometric_centering_algorithm,
+        "astrometric_centering_policy": dict(astrometric_centering_policy),
+        "adaptive_algorithm": (
+            ADAPTIVE_APERTURE_ALGORITHM
+            if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}
+            else None
+        ),
+        "adaptive_detection_algorithm": adaptive_detection_algorithm,
+        "adaptive_min_psf_snr": adaptive_min_psf_snr,
+        "adaptive_max_psf_sources_per_frame": adaptive_max_psf_sources_per_frame,
+        "adaptive_psf_cutout_radius_pix": adaptive_psf_cutout_radius_pix,
+        "adaptive_psf_min_isolation_pix": adaptive_psf_min_isolation_pix,
+        "adaptive_interpolation_neighbors": adaptive_interpolation_neighbors,
+        "adaptive_min_psf_references": adaptive_min_psf_references,
+        "adaptive_aperture_fwhm_factor": adaptive_aperture_fwhm_factor,
+        "adaptive_max_axis_ratio": adaptive_max_axis_ratio,
+        "adaptive_max_radius_scale": adaptive_max_radius_scale,
+        "adaptive_fallback_to_circular": adaptive_fallback_to_circular,
+        "psf_algorithm": SPATIAL_PSF_ALGORITHM if photometry_estimator == "spatial_psf" else None,
+        "psf_profile": psf_profile,
+        "psf_moffat_beta": psf_moffat_beta,
+        "psf_fit_radius_fwhm": psf_fit_radius_fwhm,
+        "psf_min_fit_radius_pix": psf_min_fit_radius_pix,
+        "psf_max_fit_radius_pix": psf_max_fit_radius_pix,
+        "psf_centroid_search_radius_pix": psf_centroid_search_radius_pix,
+        "psf_centroid_grid_steps": psf_centroid_grid_steps,
+        "psf_residual_clip_sigma": psf_residual_clip_sigma,
+        "psf_residual_clip_iterations": psf_residual_clip_iterations,
+        "psf_fallback_to_adaptive": psf_fallback_to_adaptive,
+        "empirical_psf_algorithm": empirical_psf_algorithm,
+        "empirical_psf_grid_size": empirical_psf_grid_size,
+        "empirical_psf_stamp_radius_pix": empirical_psf_stamp_radius_pix,
+        "empirical_psf_reference_radius_pix": empirical_psf_reference_radius_pix,
+        "empirical_psf_references_per_node": empirical_psf_references_per_node,
+        "empirical_psf_min_references_per_node": empirical_psf_min_references_per_node,
+        "empirical_psf_fallback_to_adaptive": empirical_psf_fallback_to_adaptive,
+        "annulus_inner_pix": annulus_inner_pix,
+        "annulus_outer_pix": annulus_outer_pix,
+        "zero_point": zero_point,
+        "saturation_level_adu": saturation_level_adu,
+        "catalog_name": catalog_name,
+        "reuse_existing": reuse_existing,
+        "force_recompute": force_recompute,
+        "random_error_model": random_error_model,
+        "gain_e_per_adu_override": gain_e_per_adu,
+        "read_noise_e_override": read_noise_e,
+        "background_estimator_variance_factor": background_estimator_variance_factor,
+        "empirical_background_floor": empirical_background_floor,
+        "fractional_flux_floor": fractional_flux_floor,
+        "scintillation_enabled": scintillation_enabled,
+        "scintillation_coefficient": scintillation_coefficient,
+        "telescope_aperture_m": telescope_aperture_m,
+        "site_altitude_m": site_altitude_m,
+    }
+
+
+def _immutable_forced_product_reuse_reasons(
+    published: CalibrationVersion,
+    *,
+    calibration_name: str,
+    instrument_unit_id: int | None,
+    field_id: int | None,
+    series_id: int | None,
+    parameters: Mapping[str, Any],
+    frame_ids: Iterable[int],
+    require_explicit_scope: bool = False,
+) -> tuple[str, ...]:
+    """Return fail-closed reasons when an immutable BASE is not an exact match."""
+
+    reasons: list[str] = []
+    if require_explicit_scope and field_id is None:
+        reasons.append("missing_field_id")
+    if require_explicit_scope and series_id is None:
+        reasons.append("missing_series_id")
+
+    requested_instrument_unit_id = (
+        instrument_unit_id
+        if instrument_unit_id is not None
+        else getattr(published, "instrument_unit_id", None)
+    )
+    requested_field_id = (
+        field_id
+        if field_id is not None or require_explicit_scope
+        else getattr(published, "field_id", None)
+    )
+    requested_series_id = (
+        series_id
+        if series_id is not None or require_explicit_scope
+        else getattr(published, "series_id", None)
+    )
+    requested = CalibrationVersion(
+        name=str(calibration_name),
+        model_name=f"forced_aperture_{parameters.get('random_error_model') or LEGACY_APERTURE_ERROR_MODEL}",
+        instrument_unit_id=requested_instrument_unit_id,
+        field_id=requested_field_id,
+        series_id=requested_series_id,
+        product_kind="BASE_PHOTOMETRY",
+        product_role="BASE",
+        materialization_kind="FULL_MEASUREMENTS",
+        used_catalogs={"catalog_name": parameters.get("catalog_name")},
+        parameters=dict(parameters),
+    )
+
+    if str(getattr(published, "logical_name", "") or "") != str(calibration_name):
+        reasons.append("logical_name")
+    expected_catalogs = {"catalog_name": parameters.get("catalog_name")}
+    if dict(getattr(published, "used_catalogs", {}) or {}) != expected_catalogs:
+        reasons.append("used_catalogs")
+    if not isinstance(getattr(published, "parameters", None), dict) or dict(
+        published.parameters
+    ) != dict(parameters):
+        reasons.append("parameters")
+    for key, expected in (
+        ("model_name", requested.model_name),
+        ("instrument_unit_id", requested.instrument_unit_id),
+        ("field_id", requested.field_id),
+        ("series_id", requested.series_id),
+        ("product_kind", "BASE_PHOTOMETRY"),
+        ("product_role", "BASE"),
+        ("materialization_kind", "FULL_MEASUREMENTS"),
+    ):
+        actual = getattr(published, key, None)
+        if actual != expected:
+            reasons.append(key)
+    if getattr(published, "source_calibration_version_id", None) is not None:
+        reasons.append("source_calibration_version_id")
+
+    expected_fingerprints = calibration_product_fingerprints(
+        requested,
+        frame_ids=frame_ids,
+    )
+    for key in (
+        "definition_fingerprint_sha256",
+        "input_fingerprint_sha256",
+    ):
+        expected = expected_fingerprints[key]
+        if getattr(published, key, None) != expected:
+            reasons.append(key)
+    return tuple(dict.fromkeys(reasons))
+
+
 def run_forced_aperture_photometry(
     session: Session,
     *,
@@ -326,6 +532,9 @@ def run_forced_aperture_photometry(
     diagnostics_out_dir: str | Path | None = None,
     diagnose_performance: bool = False,
     immutable_generation: bool = False,
+    field_id: int | None = None,
+    series_id: int | None = None,
+    active_generation_scope: bool = False,
     astrometric_centering_algorithm: str = GAIA_WCS_COM_ALGORITHM,
     source_detection_run_id: int | None = None,
     catalog_match_run_id: int | None = None,
@@ -414,6 +623,7 @@ def run_forced_aperture_photometry(
     centering_policy = build_gaia_wcs_com_policy(
         {"fwhm_header_unit": fwhm_header_unit, **dict(astrometric_centering_policy or {})}
     )
+    candidate_pair_evidence_by_frame = candidate_pair_evidence_by_frame or {}
 
     result = ForcedPhotometryResult(
         dry_run=dry_run,
@@ -467,6 +677,59 @@ def run_forced_aperture_photometry(
             f"{_random_error_model_tag(random_error_model)}_gaiawcscomv1"
         )
     result.calibration_name = calibration_name
+    calibration_parameters = _forced_calibration_parameters(
+        aperture_radius_pix=aperture_radius_pix,
+        photometry_estimator=photometry_estimator,
+        astrometric_centering_algorithm=astrometric_centering_algorithm,
+        astrometric_centering_policy=centering_policy,
+        adaptive_detection_algorithm=adaptive_detection_algorithm,
+        adaptive_min_psf_snr=adaptive_min_psf_snr,
+        adaptive_max_psf_sources_per_frame=adaptive_max_psf_sources_per_frame,
+        adaptive_psf_cutout_radius_pix=adaptive_psf_cutout_radius_pix,
+        adaptive_psf_min_isolation_pix=adaptive_psf_min_isolation_pix,
+        adaptive_interpolation_neighbors=adaptive_interpolation_neighbors,
+        adaptive_min_psf_references=adaptive_min_psf_references,
+        adaptive_aperture_fwhm_factor=adaptive_aperture_fwhm_factor,
+        adaptive_max_axis_ratio=adaptive_max_axis_ratio,
+        adaptive_max_radius_scale=adaptive_max_radius_scale,
+        adaptive_fallback_to_circular=adaptive_fallback_to_circular,
+        psf_profile=psf_profile,
+        psf_moffat_beta=psf_moffat_beta,
+        psf_fit_radius_fwhm=psf_fit_radius_fwhm,
+        psf_min_fit_radius_pix=psf_min_fit_radius_pix,
+        psf_max_fit_radius_pix=psf_max_fit_radius_pix,
+        psf_centroid_search_radius_pix=psf_centroid_search_radius_pix,
+        psf_centroid_grid_steps=psf_centroid_grid_steps,
+        psf_residual_clip_sigma=psf_residual_clip_sigma,
+        psf_residual_clip_iterations=psf_residual_clip_iterations,
+        psf_fallback_to_adaptive=psf_fallback_to_adaptive,
+        empirical_psf_algorithm=(
+            EMPIRICAL_PSF_ALGORITHM if photometry_estimator == "empirical_psf" else None
+        ),
+        empirical_psf_grid_size=empirical_psf_grid_size,
+        empirical_psf_stamp_radius_pix=empirical_psf_stamp_radius_pix,
+        empirical_psf_reference_radius_pix=empirical_psf_reference_radius_pix,
+        empirical_psf_references_per_node=empirical_psf_references_per_node,
+        empirical_psf_min_references_per_node=empirical_psf_min_references_per_node,
+        empirical_psf_fallback_to_adaptive=empirical_psf_fallback_to_adaptive,
+        annulus_inner_pix=annulus_inner_pix,
+        annulus_outer_pix=annulus_outer_pix,
+        zero_point=zero_point,
+        saturation_level_adu=saturation_level_adu,
+        catalog_name=catalog_name,
+        reuse_existing=reuse_existing,
+        force_recompute=force_recompute,
+        random_error_model=random_error_model,
+        gain_e_per_adu=gain_e_per_adu,
+        read_noise_e=read_noise_e,
+        background_estimator_variance_factor=background_estimator_variance_factor,
+        empirical_background_floor=empirical_background_floor,
+        fractional_flux_floor=fractional_flux_floor,
+        scintillation_enabled=scintillation_enabled,
+        scintillation_coefficient=scintillation_coefficient,
+        telescope_aperture_m=telescope_aperture_m,
+        site_altitude_m=site_altitude_m,
+    )
 
     phase_started = _timing_start()
     frames = _select_frames(
@@ -490,24 +753,40 @@ def run_forced_aperture_photometry(
             published is not None
             and str(getattr(published, "lifecycle_status", "") or "") in IMMUTABLE_CALIBRATION_STATUSES
         ):
-            reuse_published_calibration_version_id = int(published.calibration_version_id)
-            result.reuse_preflight_strategy = "BULK_GROUPED_COUNTS_V1"
-            reuse_scope_link_counts = _select_frame_link_counts_bulk(
-                session,
-                frame_ids=[int(frame.frame_id) for frame in frames],
-                catalog_name=catalog_name,
-                limit_per_frame=limit_links,
+            requested_frame_ids = [int(frame.frame_id) for frame in frames]
+            result.reuse_preflight_reasons = list(
+                _immutable_forced_product_reuse_reasons(
+                    published,
+                    calibration_name=str(calibration_name),
+                    instrument_unit_id=instrument_unit_id,
+                    field_id=field_id,
+                    series_id=series_id,
+                    parameters=calibration_parameters,
+                    frame_ids=requested_frame_ids,
+                    require_explicit_scope=bool(active_generation_scope),
+                )
             )
-            reuse_scope_existing_counts = _existing_measurement_counts_bulk(
-                session,
-                calibration_version_id=int(published.calibration_version_id),
-                frame_ids=[int(frame.frame_id) for frame in frames],
-            )
-            reuse_completed_immutable = _measurement_scope_counts_are_complete(
-                frame_ids=[int(frame.frame_id) for frame in frames],
-                required_link_counts=reuse_scope_link_counts,
-                existing_measurement_counts=reuse_scope_existing_counts,
-            )
+            if not result.reuse_preflight_reasons:
+                reuse_published_calibration_version_id = int(published.calibration_version_id)
+                result.reuse_preflight_strategy = "FINGERPRINT_SCOPE_AND_BULK_COUNTS_V2"
+                reuse_scope_link_counts = _select_frame_link_counts_bulk(
+                    session,
+                    frame_ids=requested_frame_ids,
+                    catalog_name=catalog_name,
+                    limit_per_frame=limit_links,
+                )
+                reuse_scope_existing_counts = _existing_measurement_counts_bulk(
+                    session,
+                    calibration_version_id=int(published.calibration_version_id),
+                    frame_ids=requested_frame_ids,
+                )
+                reuse_completed_immutable = _measurement_scope_counts_are_complete(
+                    frame_ids=requested_frame_ids,
+                    required_link_counts=reuse_scope_link_counts,
+                    existing_measurement_counts=reuse_scope_existing_counts,
+                )
+            else:
+                result.reuse_preflight_strategy = "FINGERPRINT_FAIL_CLOSED_V2"
 
     phase_started = _timing_start()
     if not dry_run:
@@ -515,61 +794,11 @@ def run_forced_aperture_photometry(
             session,
             name=calibration_name,
             instrument_unit_id=instrument_unit_id,
-            parameters={
-                "aperture_radius_pix": aperture_radius_pix,
-                "photometry_estimator": photometry_estimator,
-                "astrometric_centering_algorithm": astrometric_centering_algorithm,
-                "astrometric_centering_policy": centering_policy,
-                "adaptive_algorithm": (ADAPTIVE_APERTURE_ALGORITHM if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"} else None),
-                "adaptive_detection_algorithm": adaptive_detection_algorithm,
-                "adaptive_min_psf_snr": adaptive_min_psf_snr,
-                "adaptive_max_psf_sources_per_frame": adaptive_max_psf_sources_per_frame,
-                "adaptive_psf_cutout_radius_pix": adaptive_psf_cutout_radius_pix,
-                "adaptive_psf_min_isolation_pix": adaptive_psf_min_isolation_pix,
-                "adaptive_interpolation_neighbors": adaptive_interpolation_neighbors,
-                "adaptive_min_psf_references": adaptive_min_psf_references,
-                "adaptive_aperture_fwhm_factor": adaptive_aperture_fwhm_factor,
-                "adaptive_max_axis_ratio": adaptive_max_axis_ratio,
-                "adaptive_max_radius_scale": adaptive_max_radius_scale,
-                "adaptive_fallback_to_circular": adaptive_fallback_to_circular,
-                "psf_algorithm": (SPATIAL_PSF_ALGORITHM if photometry_estimator == "spatial_psf" else None),
-                "psf_profile": psf_profile,
-                "psf_moffat_beta": psf_moffat_beta,
-                "psf_fit_radius_fwhm": psf_fit_radius_fwhm,
-                "psf_min_fit_radius_pix": psf_min_fit_radius_pix,
-                "psf_max_fit_radius_pix": psf_max_fit_radius_pix,
-                "psf_centroid_search_radius_pix": psf_centroid_search_radius_pix,
-                "psf_centroid_grid_steps": psf_centroid_grid_steps,
-                "psf_residual_clip_sigma": psf_residual_clip_sigma,
-                "psf_residual_clip_iterations": psf_residual_clip_iterations,
-                "psf_fallback_to_adaptive": psf_fallback_to_adaptive,
-                "empirical_psf_algorithm": (EMPIRICAL_PSF_ALGORITHM if photometry_estimator == "empirical_psf" else None),
-                "empirical_psf_grid_size": empirical_psf_grid_size,
-                "empirical_psf_stamp_radius_pix": empirical_psf_stamp_radius_pix,
-                "empirical_psf_reference_radius_pix": empirical_psf_reference_radius_pix,
-                "empirical_psf_references_per_node": empirical_psf_references_per_node,
-                "empirical_psf_min_references_per_node": empirical_psf_min_references_per_node,
-                "empirical_psf_fallback_to_adaptive": empirical_psf_fallback_to_adaptive,
-                "annulus_inner_pix": annulus_inner_pix,
-                "annulus_outer_pix": annulus_outer_pix,
-                "zero_point": zero_point,
-                "saturation_level_adu": saturation_level_adu,
-                "catalog_name": catalog_name,
-                "reuse_existing": reuse_existing,
-                "force_recompute": force_recompute,
-                "random_error_model": random_error_model,
-                "gain_e_per_adu_override": gain_e_per_adu,
-                "read_noise_e_override": read_noise_e,
-                "background_estimator_variance_factor": background_estimator_variance_factor,
-                "empirical_background_floor": empirical_background_floor,
-                "fractional_flux_floor": fractional_flux_floor,
-                "scintillation_enabled": scintillation_enabled,
-                "scintillation_coefficient": scintillation_coefficient,
-                "telescope_aperture_m": telescope_aperture_m,
-                "site_altitude_m": site_altitude_m,
-            },
+            parameters=calibration_parameters,
             immutable_generation=immutable_generation,
             reuse_completed_immutable=reuse_completed_immutable,
+            field_id=field_id,
+            series_id=series_id,
         )
         session.flush()
         result.calibration_version_id = calibration_version.calibration_version_id
@@ -610,7 +839,6 @@ def run_forced_aperture_photometry(
         and reuse_published_calibration_version_id is not None
         and int(result.calibration_version_id) == reuse_published_calibration_version_id
     )
-    prefetched_links: dict[int, list[tuple[ForcedFrameLink, ForcedCatalogSource]]] = {}
     existing_measurement_counts: dict[int, int] = {}
     if fast_complete_reuse:
         result.reuse_fast_path = True
@@ -622,16 +850,10 @@ def run_forced_aperture_photometry(
         # Read the complete catalog-link scope in two compact scalar queries: one for
         # frame-link geometry and one for the unique catalog sources. The historical
         # path issued one ORM join query per frame, which dominated BASE setup time.
-        phase_started = _timing_start()
-        prefetched_links = _select_frame_links_bulk(
-            session,
-            frame_ids=[int(frame.frame_id) for frame in frames],
-            catalog_name=catalog_name,
-            limit_per_frame=limit_links,
-        )
-        _timing_add("select_frame_links", phase_started)
-        result.link_read_strategy = "BULK_SCALAR_2QUERY_V1"
-        result.prefetched_link_rows = int(sum(len(items) for items in prefetched_links.values()))
+        # Link geometry and catalog sources are read one frame at a time below;
+        # the historical whole-scope prefetch is intentionally not used here.
+        result.link_read_strategy = "PER_FRAME_SCALAR_2QUERY_V1"
+        result.prefetched_link_rows = 0
         if (
             (not dry_run)
             and reuse_existing
@@ -647,62 +869,6 @@ def run_forced_aperture_photometry(
             )
             _timing_add("prefetch_existing_measurement_counts", phase_started)
             result.existing_measurement_check_strategy = "BULK_GROUPED_COUNTS_V1"
-
-    adaptive_detections_by_frame: dict[int, list[dict[str, Any]]] = {}
-    if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"} and not fast_complete_reuse:
-        adaptive_detections_by_frame = _load_detection_rows(
-            session,
-            frame_ids=[int(frame.frame_id) for frame in frames],
-            algorithm=adaptive_detection_algorithm,
-            detection_run_id=source_detection_run_id,
-        )
-
-    center_refinements = {}
-    if not fast_complete_reuse:
-        current_matches = _select_current_gaia_wcs_com_matches(
-            session,
-            frame_ids=[int(frame.frame_id) for frame in frames],
-            source_detection_run_id=source_detection_run_id,
-            catalog_match_run_id=catalog_match_run_id,
-        )
-        source_ids_by_catalog_source_id = {
-            int(source.catalog_source_id): str(source.source_id)
-            for frame_links in prefetched_links.values()
-            for _link, source in frame_links
-        }
-        nearest_neighbor_by_source_id: dict[str, float | None] = {}
-        if neighbor_completeness_proven and working_catalog is not None and current_matches:
-            matched_source_ids = sorted(
-                {
-                    str(row["source_id"])
-                    for frame_rows in current_matches.values()
-                    for row in frame_rows
-                    if row.get("source_id") is not None
-                }
-            )
-            try:
-                nearest_neighbor_by_source_id = (
-                    working_catalog.nearest_neighbor_separations(matched_source_ids)
-                )
-            except Exception:  # noqa: BLE001 - neighbor failures disable only local COM.
-                # A transient neighbor-index failure only disables local COM; exact
-                # accepted matches can still support the guarded frame translation.
-                nearest_neighbor_by_source_id = {}
-        center_refinements = build_gaia_wcs_com_refinements(
-            prefetched_links,
-            current_matches,
-            {int(frame.frame_id): frame for frame in frames},
-            candidate_pair_evidence_by_frame=candidate_pair_evidence_by_frame,
-            source_ids_by_catalog_source_id=source_ids_by_catalog_source_id,
-            nearest_neighbor_by_source_id=nearest_neighbor_by_source_id,
-            neighbor_completeness_proven=neighbor_completeness_proven,
-            neighbor_query_margin_arcmin=neighbor_query_margin_arcmin,
-            source_detection_run_id=source_detection_run_id,
-            catalog_match_run_id=catalog_match_run_id,
-            aperture_radius_pix=float(aperture_radius_pix),
-            fwhm_header_unit=fwhm_header_unit,
-            policy=centering_policy,
-        )
 
     # PostgreSQL fresh immutable BASE generations can be streamed directly into
     # measurements. Existing/legacy targets retain the staging + UPSERT path.
@@ -740,12 +906,26 @@ def run_forced_aperture_photometry(
     for frame in tqdm(frames, desc=photometry_desc, unit="frame"):
         frame_started = _timing_start()
         result.checked_frames += 1
+        frame_id = int(frame.frame_id)
+        links: list[tuple[ForcedFrameLink, ForcedCatalogSource]] = []
+        if not fast_complete_reuse:
+            phase_started = _timing_start()
+            # Read exactly one frame's links and source payloads. Nothing from
+            # this reader is retained after the current frame is complete.
+            frame_links = _select_frame_links_bulk(
+                session,
+                frame_ids=[frame_id],
+                catalog_name=catalog_name,
+                limit_per_frame=limit_links,
+            )
+            links = frame_links.get(frame_id, [])
+            result.prefetched_link_rows += len(links)
+            _timing_add("select_frame_links", phase_started)
         path = Path(frame.raw_path)
         if not path.exists():
             result.skipped_missing_file += 1
             continue
 
-        frame_id = int(frame.frame_id)
         if fast_complete_reuse:
             link_count = int((reuse_scope_link_counts or {}).get(frame_id, 0))
             if link_count <= 0:
@@ -763,7 +943,6 @@ def run_forced_aperture_photometry(
                 frame.processing_status = FrameStatus.PHOTOMETRY_DONE
             continue
 
-        links = prefetched_links.get(frame_id, [])
         if not links:
             continue
         result.selected_links += len(links)
@@ -776,6 +955,61 @@ def run_forced_aperture_photometry(
                 if update_processing_status:
                     frame.processing_status = FrameStatus.PHOTOMETRY_DONE
                 continue
+
+        adaptive_detections: list[dict[str, Any]] = []
+        if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}:
+            adaptive_detections_by_frame = _load_detection_rows(
+                session,
+                frame_ids=[frame_id],
+                algorithm=adaptive_detection_algorithm,
+                detection_run_id=source_detection_run_id,
+            )
+            adaptive_detections = adaptive_detections_by_frame.get(frame_id, [])
+        current_matches = _select_current_gaia_wcs_com_matches(
+            session,
+            frame_ids=[frame_id],
+            source_detection_run_id=source_detection_run_id,
+            catalog_match_run_id=catalog_match_run_id,
+        )
+        source_ids_by_catalog_source_id = {
+            int(source.catalog_source_id): str(source.source_id)
+            for _link, source in links
+        }
+        nearest_neighbor_by_source_id: dict[str, float | None] = {}
+        if neighbor_completeness_proven and working_catalog is not None and current_matches:
+            matched_source_ids = sorted(
+                {
+                    str(row["source_id"])
+                    for row in current_matches.get(frame_id, [])
+                    if row.get("source_id") is not None
+                }
+            )
+            try:
+                nearest_neighbor_by_source_id = (
+                    working_catalog.nearest_neighbor_separations(matched_source_ids)
+                )
+            except Exception:  # noqa: BLE001 - neighbor failures disable only local COM.
+                # A transient neighbor-index failure only disables local COM; exact
+                # accepted matches can still support the guarded frame translation.
+                nearest_neighbor_by_source_id = {}
+        frame_evidence = {}
+        if frame_id in candidate_pair_evidence_by_frame:
+            frame_evidence[frame_id] = candidate_pair_evidence_by_frame[frame_id]
+        center_refinements = build_gaia_wcs_com_refinements(
+            {frame_id: [link for link, _source in links]},
+            current_matches,
+            {frame_id: frame},
+            candidate_pair_evidence_by_frame=frame_evidence,
+            source_ids_by_catalog_source_id=source_ids_by_catalog_source_id,
+            nearest_neighbor_by_source_id=nearest_neighbor_by_source_id,
+            neighbor_completeness_proven=neighbor_completeness_proven,
+            neighbor_query_margin_arcmin=neighbor_query_margin_arcmin,
+            source_detection_run_id=source_detection_run_id,
+            catalog_match_run_id=catalog_match_run_id,
+            aperture_radius_pix=float(aperture_radius_pix),
+            fwhm_header_unit=fwhm_header_unit,
+            policy=centering_policy,
+        )
 
         try:
             phase_started = _timing_start()
@@ -836,7 +1070,7 @@ def run_forced_aperture_photometry(
         if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}:
             psf_refs = _build_psf_references(
                 data,
-                adaptive_detections_by_frame.get(frame_id, []),
+                adaptive_detections,
                 min_snr=float(adaptive_min_psf_snr),
                 max_sources=int(adaptive_max_psf_sources_per_frame),
                 cutout_radius_pix=int(adaptive_psf_cutout_radius_pix),
@@ -876,7 +1110,7 @@ def run_forced_aperture_photometry(
         if photometry_estimator == "empirical_psf":
             empirical_psf_field = build_empirical_psf_field(
                 data,
-                adaptive_detections_by_frame.get(frame_id, []),
+                adaptive_detections,
                 min_snr=float(adaptive_min_psf_snr),
                 max_sources=int(adaptive_max_psf_sources_per_frame),
                 min_isolation_pix=float(adaptive_psf_min_isolation_pix),
@@ -1794,26 +2028,39 @@ def _select_frame_links(
         stmt = stmt.where(CatalogSource.catalog_name == catalog_name)
     if limit is not None:
         stmt = stmt.limit(limit)
-    return [(link, source) for link, source in session.execute(stmt).all()]
+    result = session.execute(stmt)
+    rows = result.fetchmany(FORCED_FRAME_LINK_FETCH_BATCH_SIZE)
+    links = [(link, source) for link, source in rows]
+    while len(rows) == FORCED_FRAME_LINK_FETCH_BATCH_SIZE:
+        rows = result.fetchmany(FORCED_FRAME_LINK_FETCH_BATCH_SIZE)
+        links.extend((link, source) for link, source in rows)
+    return links
 
 
-def _select_frame_links_bulk(
+def _iter_mapping_rows(
+    session: Session,
+    statement,
+    *,
+    batch_size: int,
+):
+    """Yield database mappings in bounded batches without retaining the scope."""
+
+    mappings = session.execute(statement).mappings()
+    while True:
+        batch = mappings.fetchmany(int(batch_size))
+        if not batch:
+            return
+        yield from batch
+
+
+def _select_frame_links_bounded(
     session: Session,
     *,
-    frame_ids: list[int],
+    frame_id: int,
     catalog_name: str | None,
     limit_per_frame: int | None,
-) -> dict[int, list[tuple[ForcedFrameLink, ForcedCatalogSource]]]:
-    """Prefetch the forced-photometry link scope without ORM hydration.
-
-    The hot path historically executed one ``FrameCatalogLink + CatalogSource``
-    ORM join per frame. Here link geometry is fetched once for the full frame
-    scope, then the much smaller unique catalog-source set is fetched once.
-    Per-frame ordering and ``limit_per_frame`` semantics are preserved exactly.
-    """
-
-    if not frame_ids:
-        return {}
+) -> list[tuple[ForcedFrameLink, ForcedCatalogSource]]:
+    """Read one frame's forced-photometry links and sources at a time."""
 
     stmt = (
         select(
@@ -1823,9 +2070,9 @@ def _select_frame_links_bulk(
             FrameCatalogLink.x.label("x"),
             FrameCatalogLink.y.label("y"),
         )
-        .where(FrameCatalogLink.frame_id.in_([int(value) for value in frame_ids]))
+        .where(FrameCatalogLink.frame_id == int(frame_id))
         .where(FrameCatalogLink.in_footprint.is_(True))
-        .order_by(FrameCatalogLink.frame_id, FrameCatalogLink.frame_catalog_link_id)
+        .order_by(FrameCatalogLink.frame_catalog_link_id)
     )
     if catalog_name:
         stmt = stmt.join(
@@ -1833,27 +2080,32 @@ def _select_frame_links_bulk(
             CatalogSource.catalog_source_id == FrameCatalogLink.catalog_source_id,
         ).where(CatalogSource.catalog_name == catalog_name)
 
-    raw_links = list(session.execute(stmt).mappings().all())
-    link_rows_by_frame: dict[int, list[ForcedFrameLink]] = {}
-    source_ids: set[int] = set()
     per_frame_limit = None if limit_per_frame is None else max(0, int(limit_per_frame))
-    for row in raw_links:
-        frame_id = int(row["frame_id"])
-        bucket = link_rows_by_frame.setdefault(frame_id, [])
-        if per_frame_limit is not None and len(bucket) >= per_frame_limit:
-            continue
+    if per_frame_limit == 0:
+        return []
+    if per_frame_limit is not None:
+        stmt = stmt.limit(per_frame_limit)
+    link_rows: list[ForcedFrameLink] = []
+    source_ids: set[int] = set()
+    for row in _iter_mapping_rows(
+        session,
+        stmt,
+        batch_size=FORCED_FRAME_LINK_FETCH_BATCH_SIZE,
+    ):
+        if per_frame_limit is not None and len(link_rows) >= per_frame_limit:
+            break
         link = ForcedFrameLink(
             frame_catalog_link_id=int(row["frame_catalog_link_id"]),
-            frame_id=frame_id,
+            frame_id=int(row["frame_id"]),
             catalog_source_id=int(row["catalog_source_id"]),
             x=_finite_float(row["x"]),
             y=_finite_float(row["y"]),
         )
-        bucket.append(link)
+        link_rows.append(link)
         source_ids.add(link.catalog_source_id)
 
     if not source_ids:
-        return {frame_id: [] for frame_id in link_rows_by_frame}
+        return []
 
     source_stmt = (
         select(
@@ -1871,7 +2123,6 @@ def _select_frame_links_bulk(
         .where(CatalogSource.catalog_source_id.in_(sorted(source_ids)))
         .order_by(CatalogSource.catalog_source_id)
     )
-    source_rows = list(session.execute(source_stmt).mappings().all())
     sources = {
         int(row["catalog_source_id"]): ForcedCatalogSource(
             catalog_source_id=int(row["catalog_source_id"]),
@@ -1885,17 +2136,48 @@ def _select_frame_links_bulk(
             ref_mags=dict(row["ref_mags"] or {}),
             colors=dict(row["colors"] or {}),
         )
-        for row in source_rows
+        for row in _iter_mapping_rows(
+            session,
+            source_stmt,
+            batch_size=FORCED_FRAME_LINK_FETCH_BATCH_SIZE,
+        )
     }
+    return [
+        (link, sources[link.catalog_source_id])
+        for link in link_rows
+        if link.catalog_source_id in sources
+    ]
 
+
+def _select_frame_links_bulk(
+    session: Session,
+    *,
+    frame_ids: list[int],
+    catalog_name: str | None,
+    limit_per_frame: int | None,
+) -> dict[int, list[tuple[ForcedFrameLink, ForcedCatalogSource]]]:
+    """Compatibility wrapper returning bounded per-frame link reads.
+
+    The active forced-photometry path invokes this wrapper with one frame. This
+    wrapper is retained for library/tests that request a grouped result, but it
+    never issues a whole-scope link/source query.
+    """
+
+    if not frame_ids:
+        return {}
     grouped: dict[int, list[tuple[ForcedFrameLink, ForcedCatalogSource]]] = {}
-    for frame_id, links in link_rows_by_frame.items():
-        items: list[tuple[ForcedFrameLink, ForcedCatalogSource]] = []
-        for link in links:
-            source = sources.get(link.catalog_source_id)
-            if source is not None:
-                items.append((link, source))
-        grouped[frame_id] = items
+    source_cache: dict[int, ForcedCatalogSource] = {}
+    for frame_id in frame_ids:
+        rows = _select_frame_links_bounded(
+            session,
+            frame_id=int(frame_id),
+            catalog_name=catalog_name,
+            limit_per_frame=limit_per_frame,
+        )
+        grouped[int(frame_id)] = [
+            (link, source_cache.setdefault(source.catalog_source_id, source))
+            for link, source in rows
+        ]
     return grouped
 
 
@@ -1973,7 +2255,11 @@ def _select_current_gaia_wcs_com_matches(
         )
     )
     grouped: dict[int, list[dict[str, Any]]] = {}
-    for row in session.execute(stmt).mappings().all():
+    for row in _iter_mapping_rows(
+        session,
+        stmt,
+        batch_size=FORCED_DETECTION_FETCH_BATCH_SIZE,
+    ):
         frame_id = int(row["frame_id"])
         grouped.setdefault(frame_id, []).append(dict(row))
     return grouped
@@ -2046,10 +2332,13 @@ def _select_frame_link_counts_bulk(
             CatalogSource.catalog_source_id == FrameCatalogLink.catalog_source_id,
         ).where(CatalogSource.catalog_name == catalog_name)
 
-    rows = session.execute(stmt).mappings().all()
     per_frame_limit = None if limit_per_frame is None else max(0, int(limit_per_frame))
     counts: dict[int, int] = {}
-    for row in rows:
+    for row in _iter_mapping_rows(
+        session,
+        stmt,
+        batch_size=FORCED_FRAME_LINK_FETCH_BATCH_SIZE,
+    ):
         value = int(row["n_links"] or 0)
         if per_frame_limit is not None:
             value = min(value, per_frame_limit)
@@ -2078,7 +2367,11 @@ def _existing_measurement_counts_bulk(
     )
     return {
         int(row["frame_id"]): int(row["n_measurements"] or 0)
-        for row in session.execute(stmt).mappings().all()
+        for row in _iter_mapping_rows(
+            session,
+            stmt,
+            batch_size=FORCED_FRAME_LINK_FETCH_BATCH_SIZE,
+        )
     }
 
 
@@ -2124,19 +2417,34 @@ def _get_or_create_calibration_version(
     name: str,
     instrument_unit_id: int | None,
     parameters: dict,
+    field_id: int | None = None,
+    series_id: int | None = None,
     immutable_generation: bool = False,
     reuse_completed_immutable: bool = False,
 ) -> CalibrationVersion:
     existing = session.scalar(select(CalibrationVersion).where(CalibrationVersion.name == name))
     if existing is not None:
         existing_parameters = existing.parameters if isinstance(existing.parameters, dict) else {}
+        existing_is_immutable = (
+            str(getattr(existing, "lifecycle_status", "") or "")
+            in IMMUTABLE_CALIBRATION_STATUSES
+        )
         for key in ("astrometric_centering_algorithm", "astrometric_centering_policy"):
             if existing_parameters.get(key) != parameters.get(key):
-                raise ValueError(
-                    "Calibration name already exists with incompatible "
-                    f"astrometric centering provenance: name={name!r}, field={key!r}. "
-                    "Use a distinct calibration name."
-                )
+                # A failed immutable-reuse preflight deliberately routes through
+                # prepare_calibration_version_for_write(), which allocates the
+                # next generation without touching the old BASE. Mutable legacy
+                # rows retain the historical explicit incompatibility guard.
+                if not (
+                    existing_is_immutable
+                    and immutable_generation
+                    and not reuse_completed_immutable
+                ):
+                    raise ValueError(
+                        "Calibration name already exists with incompatible "
+                        f"astrometric centering provenance: name={name!r}, field={key!r}. "
+                        "Use a distinct calibration name."
+                    )
     if existing is not None and str(getattr(existing, "lifecycle_status", "") or "") not in {
         "COMPLETE_IMMUTABLE",
         "SUPERSEDED_IMMUTABLE",
@@ -2184,6 +2492,10 @@ def _get_or_create_calibration_version(
             f"calibration_version_id={cv.calibration_version_id}, fields={mismatches}"
         )
     if not immutable:
+        if field_id is not None:
+            cv.field_id = int(field_id)
+        if series_id is not None:
+            cv.series_id = int(series_id)
         for key, value in expected.items():
             setattr(cv, key, value)
         session.flush()
@@ -2253,8 +2565,6 @@ def _load_persisted_error_diagnostics(
     )
     if frame_ids:
         stmt = stmt.where(Measurement.frame_id.in_(frame_ids))
-    measurements = list(session.execute(stmt).mappings().all())
-
     selected_mag_errors: list[float] = []
     physical_mag_errors: list[float] = []
     legacy_mag_errors: list[float] = []
@@ -2273,8 +2583,14 @@ def _load_persisted_error_diagnostics(
     measurements_background_detector_prediction = 0
     measurements_scintillation_available = 0
     by_frame: dict[int, dict[str, Any]] = {}
+    n_rows = 0
 
-    for measurement in measurements:
+    for measurement in _iter_mapping_rows(
+        session,
+        stmt,
+        batch_size=FORCED_DETECTION_FETCH_BATCH_SIZE,
+    ):
+        n_rows += 1
         flags_value = measurement["flags"]
         flags = flags_value if isinstance(flags_value, dict) else {}
         frame_id = int(measurement["frame_id"])
@@ -2421,7 +2737,7 @@ def _load_persisted_error_diagnostics(
         )
 
     return {
-        "n_rows": len(measurements),
+        "n_rows": n_rows,
         "selected_mag_errors": selected_mag_errors,
         "physical_mag_errors": physical_mag_errors,
         "legacy_mag_errors": legacy_mag_errors,

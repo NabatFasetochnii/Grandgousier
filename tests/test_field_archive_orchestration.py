@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -274,21 +275,22 @@ def test_too_small_new_or_incomplete_batches_are_skipped_before_stage2():
     assert _batch_action("READY", resume=True, max_series_like_group_files=1) == "SKIP_READY"
 
 
-def test_group_detected_by_parent_creates_independent_leaf_batches(tmp_path: Path):
+def test_group_detected_by_operational_date_creates_daily_batches(tmp_path: Path):
     a = tmp_path / "2018" / "09" / "16"
     b = tmp_path / "2018" / "09" / "23"
     a.mkdir(parents=True)
     b.mkdir(parents=True)
     rows = [
-        SimpleNamespace(path=str(a / "1.fits"), date_obs=datetime(2018, 9, 16, 18, tzinfo=timezone.utc), object_name="GPX", filter_name="V"),
-        SimpleNamespace(path=str(a / "2.fits"), date_obs=datetime(2018, 9, 16, 18, tzinfo=timezone.utc), object_name="GPX", filter_name="R"),
-        SimpleNamespace(path=str(b / "3.fits"), date_obs=datetime(2018, 9, 23, 18, tzinfo=timezone.utc), object_name="GPX", filter_name="V"),
+        SimpleNamespace(path=str(a / "1.fits"), date_obs=datetime(2018, 9, 16, 18, tzinfo=timezone.utc), site="KAO", object_name="GPX", filter_name="V"),
+        SimpleNamespace(path=str(a / "2.fits"), date_obs=datetime(2018, 9, 16, 18, tzinfo=timezone.utc), site="KAO", object_name="GPX", filter_name="R"),
+        SimpleNamespace(path=str(b / "3.fits"), date_obs=datetime(2018, 9, 23, 18, tzinfo=timezone.utc), site="KAO", object_name="GPX", filter_name="V"),
     ]
     batches = _group_detected_by_parent(tmp_path, rows)
     assert [row["observation_date"] for row in batches] == ["2018-09-16", "2018-09-23"]
-    assert batches[0]["relative_path"] == str(Path("2018") / "09" / "16")
+    assert batches[0]["relative_path"] == "2018-09-16"
     assert batches[0]["filters"] == ["R", "V"]
-    assert len(batches[0]["paths"]) == 2
+    assert batches[0]["paths"] == [str(a / "1.fits"), str(a / "2.fits")]
+    assert batches[0]["source_directories"] == [str(Path("2018") / "09" / "16")]
     assert batches[0]["max_series_like_group_files"] == 1
 
 
@@ -371,13 +373,100 @@ def test_consolidated_report_writes_machine_and_human_products(tmp_path: Path):
     assert "good_frames" in (tmp_path / "frame_qc.csv").read_text(encoding="utf-8-sig")
 
 
-def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tmp_path: Path):
+def test_stage2_only_route_writes_compact_manifest_and_readiness_only(tmp_path: Path):
+    result = FieldArchiveRunResult(
+        field_id=33,
+        processed_root="processed",
+        catalog_name="registered_catalog",
+        execute=True,
+        resume=True,
+        stage2_recipe="photometry_catalog_v1",
+        policies=[],
+        control_object_ids=[],
+        status="READY_STAGE2",
+    )
+    result.batches = [
+        {
+            "relative_path": "2018-09-16",
+            "db_status": "NEW",
+            "exact_paths": ["frame.fits"],
+        }
+    ]
+    result.stage2_runs = [
+        {
+            "batch_relative_path": "2018-09-16",
+            "batch_date": "2018-09-16",
+            "status": "DONE",
+            "manifest_path": "stage2/2018-09-16/manifest.json",
+            "processed_series_ids": [88],
+            "pipeline_results": [
+                {
+                    "series_id": 88,
+                    "pipeline_run_id": 900,
+                    "status": "DONE",
+                    "object_qc_rows": [{"object_id": 1, "rms": 0.01}],
+                }
+            ],
+        }
+    ]
+    result.stage2_recipe_readiness = [
+        {
+            "series_id": 88,
+            "stage3_status": "READY",
+            "recipe_compatibility": "READY_STAGE2_RECIPE",
+            "science_calibration_id": 1100,
+            "pipeline_run_id": 900,
+            "provenance_source": "pipeline_runs.recipe_json",
+        }
+    ]
+    result.science_verifications = [{"series_id": 88, "status": "OK"}]
+    result.catalog_identity = {"status": "READY_SHARED_IDENTITY"}
+
+    _write_reports(result, tmp_path)
+
+    assert (tmp_path / "final_report.json").exists()
+    assert (tmp_path / "stage2_recipe_readiness.csv").exists()
+    for name in (
+        "batches.csv",
+        "series.csv",
+        "interseries_edges.csv",
+        "interseries_offsets.csv",
+        "control_objects.csv",
+        "frame_qc.csv",
+        "report.html",
+    ):
+        assert not (tmp_path / name).exists()
+
+    payload = json.loads((tmp_path / "final_report.json").read_text(encoding="utf-8"))
+    assert payload["method"]["stage3"] == "NOT_REQUESTED"
+    assert payload["method"]["m5"] == "NOT_REQUESTED"
+    assert payload["counts"]["processed_series"] == 1
+    assert payload["provenance"]["stage2_batch_manifests"] == [
+        {
+            "batch_relative_path": "2018-09-16",
+            "batch_date": "2018-09-16",
+            "status": "DONE",
+            "manifest_path": "stage2/2018-09-16/manifest.json",
+        }
+    ]
+    assert "object_qc_rows" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    ("workflow_catalog", "expected_archive_catalog"),
+    [("gaia_dr3", None), ("shared", "shared")],
+)
+def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(
+    monkeypatch, tmp_path: Path, workflow_catalog: str, expected_archive_catalog: str | None
+):
     import sys
     import types
 
     root = tmp_path / "processed"
     batch = root / "2018" / "09" / "16"
+    other_batch = root / "2018" / "09" / "17"
     batch.mkdir(parents=True)
+    other_batch.mkdir(parents=True)
 
     def module(name, **attrs):
         mod = types.ModuleType(name)
@@ -389,8 +478,13 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
     detected = [
         *[
             SimpleNamespace(
-                path=str(batch / f"v_{i:02d}.fits"),
-                date_obs=datetime(2018, 9, 16, 18, tzinfo=timezone.utc),
+                path=str((batch if i < 5 else other_batch) / f"v_{i:02d}.fits"),
+                date_obs=(
+                    datetime(2018, 9, 16, 22, tzinfo=timezone.utc)
+                    if i < 5
+                    else datetime(2018, 9, 17, 6, tzinfo=timezone.utc)
+                ),
+                site="KAO",
                 object_name="GPX",
                 filter_name="V",
             )
@@ -398,8 +492,13 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
         ],
         *[
             SimpleNamespace(
-                path=str(batch / f"r_{i:02d}.fits"),
-                date_obs=datetime(2018, 9, 16, 18, tzinfo=timezone.utc),
+                path=str((batch if i < 5 else other_batch) / f"r_{i:02d}.fits"),
+                date_obs=(
+                    datetime(2018, 9, 16, 22, tzinfo=timezone.utc)
+                    if i < 5
+                    else datetime(2018, 9, 17, 6, tzinfo=timezone.utc)
+                ),
+                site="KAO",
                 object_name="GPX",
                 filter_name="R",
             )
@@ -492,7 +591,13 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
         def to_dict(self):
             return {"status": self.status, "series": [vars(v) for v in self.series]}
 
-    module("grandgousier.interseries.planning", build_interseries_plan=lambda *a, **k: Plan())
+    plan_catalog_names = []
+
+    def fake_build_interseries_plan(*args, **kwargs):
+        plan_catalog_names.append(kwargs.get("catalog_name"))
+        return Plan()
+
+    module("grandgousier.interseries.planning", build_interseries_plan=fake_build_interseries_plan)
 
     class Audit:
         status = "READY_SHARED_IDENTITY"
@@ -594,7 +699,7 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
         database_url=None,
         processed_root=root,
         field_id=33,
-        catalog_name="shared",
+        catalog_name=workflow_catalog,
         policies=[parse_stage3_policy("V:15:76"), parse_stage3_policy("R:20:77")],
         control_object_ids=[30112],
         execute=True,
@@ -603,6 +708,17 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
     )
     assert result.status == "READY"
     assert len(process_calls) == 1
+    assert process_calls[0]["catalog_name"] == expected_archive_catalog
+    assert result.catalog_name == workflow_catalog
+    assert plan_catalog_names and set(plan_catalog_names) == {workflow_catalog}
+    assert process_calls[0]["root"] == root
+    assert process_calls[0]["recursive"] is False
+    assert process_calls[0]["exact_paths"] == tuple(sorted(row.path for row in detected))
+    assert result.batches[0]["source_directories"] == [
+        str(Path("2018") / "09" / "16"), str(Path("2018") / "09" / "17")
+    ]
+    assert result.batches[0]["exact_paths"] == sorted(row.path for row in detected)
+    assert result.operational_time_policy["site_timezones"]["KAO"] == "Asia/Yekaterinburg"
     assert result.stage2_runs[0]["pipeline_results"][0]["status"] == "DONE_WITH_WARNINGS"
     assert process_calls[0]["photometry_estimator"] == "adaptive_ellipse"
     assert process_calls[0]["enable_spatial_ensemble"] is False
@@ -615,6 +731,166 @@ def test_execute_orchestration_runs_new_batch_then_stage3_and_m5(monkeypatch, tm
         expected_bundle / "object_30112_summary.json"
     )
     assert (tmp_path / "report" / "final_report.json").exists()
+
+
+def test_photometry_catalog_route_stops_after_stage2_without_gaia_or_stage3(
+    monkeypatch, tmp_path: Path
+):
+    import sys
+    import types
+
+    root = tmp_path / "processed"
+    root.mkdir()
+    detected = [
+        SimpleNamespace(
+            path=str(root / f"frame_{index:02d}.fits"),
+            date_obs=datetime(2018, 9, 16, 22, tzinfo=timezone.utc),
+            site="KAO",
+            object_name="GPX",
+            filter_name="V",
+        )
+        for index in range(10)
+    ]
+
+    def module(name, **attrs):
+        mod = types.ModuleType(name)
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    class FakeArchiveResult:
+        status = "DONE"
+        failed_files = 0
+        processed_series_ids = [88]
+        pipeline_results = [
+            {"series_id": 88, "filter_name": "V", "status": "DONE", "science_status": "OK"}
+        ]
+
+        def to_dict(self):
+            return {
+                "status": self.status,
+                "failed_files": self.failed_files,
+                "processed_series_ids": self.processed_series_ids,
+                "pipeline_results": self.pipeline_results,
+            }
+
+    process_calls = []
+
+    def fake_process_archive_path(_session, **kwargs):
+        process_calls.append(kwargs)
+        return FakeArchiveResult()
+
+    module(
+        "grandgousier.archive.auto_process",
+        DEFAULT_EXTENSIONS=(".fits",),
+        process_archive_path=fake_process_archive_path,
+        scan_archive_path=lambda *args, **kwargs: (detected, [], []),
+    )
+
+    class FakeMappedResult:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, statement, params=None):
+            assert "FROM frames fr" in str(statement)
+            return FakeMappedResult()
+
+    class FakeSessionFactory:
+        def __call__(self):
+            return FakeSession()
+
+        def begin(self):
+            return FakeSession()
+
+    module("grandgousier.db.session", make_session_factory=lambda url: FakeSessionFactory())
+
+    class Candidate:
+        series_id = 88
+        filter_name = "V"
+        calibration_version_id = 1100
+        calibration_name = "science_v"
+        pipeline_run_id = 900
+        pipeline_status = "DONE"
+        status = "READY"
+        n_science_frames = 10
+        recipe_compatibility = "READY_STAGE2_RECIPE"
+        recipe_mismatch_reasons = ()
+        recipe_compatibility_notes = ()
+        provenance_source = "pipeline_runs.recipe_json"
+
+    class Plan:
+        series = [Candidate()]
+
+    import grandgousier.interseries.planning as planning_module
+
+    monkeypatch.setattr(
+        planning_module,
+        "build_interseries_plan",
+        lambda *args, **kwargs: Plan(),
+    )
+    module(
+        "grandgousier.photometry.science_materialization",
+        science_materialization_parity_report=lambda *args, **kwargs: {"status": "OK"},
+    )
+
+    class Audit:
+        status = "READY_SHARED_IDENTITY"
+
+        def to_dict(self):
+            return {"status": self.status}
+
+    module(
+        "grandgousier.interseries.catalog_identity",
+        audit_field_catalog_identity=lambda *args, **kwargs: Audit(),
+    )
+
+    events = []
+    from grandgousier.orchestration.field_archive import run_field_archive_workflow
+
+    result = run_field_archive_workflow(
+        database_url=None,
+        processed_root=root,
+        field_id=33,
+        catalog_name="registered_catalog",
+        policies=[],
+        execute=True,
+        stage2_recipe="photometry_catalog_v1",
+        out_root=tmp_path / "report",
+        event_callback=lambda event, payload: events.append(event),
+    )
+
+    assert result.status == "READY_STAGE2"
+    assert result.policies == []
+    assert result.stage3 == []
+    assert result.control_objects == []
+    assert result.stage2_recipe_readiness[0]["recipe_compatibility"] == "READY_STAGE2_RECIPE"
+    assert process_calls[0]["catalog_name"] == "registered_catalog"
+    assert process_calls[0]["stage2_recipe"] == "photometry_catalog_v1"
+    assert "stage3_scope_started" not in events
+    assert "m5_control_started" not in events
+    assert (tmp_path / "report" / "final_report.json").exists()
+    assert (tmp_path / "report" / "stage2_recipe_readiness.csv").exists()
+    for name in (
+        "batches.csv",
+        "series.csv",
+        "interseries_edges.csv",
+        "interseries_offsets.csv",
+        "control_objects.csv",
+        "frame_qc.csv",
+        "report.html",
+    ):
+        assert not (tmp_path / "report" / name).exists()
 
 
 def test_duplicate_filter_policies_are_rejected(tmp_path: Path):
@@ -632,21 +908,56 @@ def test_duplicate_filter_policies_are_rejected(tmp_path: Path):
         )
 
 
-def test_group_detected_marks_multidate_leaf_ambiguous(tmp_path: Path):
-    from grandgousier.orchestration.field_archive import _group_detected_by_parent
+def test_group_detected_splits_one_directory_across_operational_dates(tmp_path: Path):
+    from grandgousier.orchestration.field_archive import _group_detected_by_operational_date
 
     root = tmp_path / "processed"
     leaf = root / "mixed"
     leaf.mkdir(parents=True)
     rows = [
-        SimpleNamespace(path=str(leaf / "a.fits"), date_obs=datetime(2018, 9, 16, 23, tzinfo=timezone.utc), object_name="GPX", filter_name="V"),
-        SimpleNamespace(path=str(leaf / "b.fits"), date_obs=datetime(2018, 9, 17, 0, tzinfo=timezone.utc), object_name="GPX", filter_name="R"),
+        SimpleNamespace(
+            path=str(leaf / "before.fits"),
+            date_obs=datetime(2018, 9, 16, 6, 59, 59, tzinfo=timezone.utc),
+            site="KAO", object_name="GPX", filter_name="V",
+        ),
+        SimpleNamespace(
+            path=str(leaf / "after.fits"),
+            date_obs=datetime(2018, 9, 16, 7, 0, 0, tzinfo=timezone.utc),
+            site="KAO", object_name="GPX", filter_name="V",
+        ),
     ]
-    grouped = _group_detected_by_parent(root, rows)
+    grouped = _group_detected_by_operational_date(root, rows)
+    assert [row["observation_date"] for row in grouped] == ["2018-09-15", "2018-09-16"]
+    assert [row["paths"] for row in grouped] == [
+        [str(leaf / "before.fits")],
+        [str(leaf / "after.fits")],
+    ]
+
+
+def test_group_detected_merges_one_operational_date_across_directories_exactly(tmp_path: Path):
+    from grandgousier.orchestration.field_archive import _group_detected_by_operational_date
+
+    root = tmp_path / "processed"
+    first_dir, second_dir = root / "a", root / "b"
+    first_dir.mkdir(parents=True)
+    second_dir.mkdir(parents=True)
+    rows = [
+        SimpleNamespace(
+            path=str(first_dir / "first.fits"),
+            date_obs=datetime(2018, 9, 16, 22, tzinfo=timezone.utc),
+            site="KAO", object_name="GPX", filter_name="V",
+        ),
+        SimpleNamespace(
+            path=str(second_dir / "second.fits"),
+            date_obs=datetime(2018, 9, 17, 6, 30, tzinfo=timezone.utc),
+            site="KAO", object_name="GPX", filter_name="V",
+        ),
+    ]
+    grouped = _group_detected_by_operational_date(root, rows)
     assert len(grouped) == 1
-    assert grouped[0]["observation_date"] is None
-    assert grouped[0]["date_ambiguous"] is True
-    assert grouped[0]["observation_dates"] == ["2018-09-16", "2018-09-17"]
+    assert grouped[0]["observation_date"] == "2018-09-16"
+    assert grouped[0]["paths"] == sorted([str(first_dir / "first.fits"), str(second_dir / "second.fits")])
+    assert grouped[0]["source_directories"] == [str(Path("a")), str(Path("b"))]
 
 
 def test_real_plan_shape_marks_6_and_3_frame_leaves_too_small(tmp_path: Path):

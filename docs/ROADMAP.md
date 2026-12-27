@@ -1,4 +1,10 @@
 # Grandgousier — план перехода к 0.7 clean rebuild
+## Current bounded route — `photometry_catalog_v1` Stage-2 only
+- Use `python -m grandgousier.cli --database-url $env:GRANDGOUSIER_DATABASE_URL process-field-archive --processed-root <processed-root> --field-id <field-id> --catalog-name <registered-catalog> --stage2-recipe photometry_catalog_v1 --execute --resume`.
+- The catalog name must already be registered and non-empty. This route performs no Gaia/network acquisition, rejects Stage-3 policies, and preserves resumable READY/incomplete batch handling.
+- It ends at `READY_STAGE2` after Stage-2 readiness/provenance checks. Stage 3/M0, M5, candidate/object diagnostics, and per-series light-curve-summary JSON are out of scope. The field output is only the compact route manifest plus recipe-readiness data; Stage-3 Parquet/global values remain null/`NOT_REQUESTED` unless a separate immutable M4 generation is selected.
+- The current server/database boundary is unverified: no live DB, network, archive execution, or real-data science acceptance is claimed by this route implementation or its local tests.
+
 - Added guarded `gaia_wcs_com_v1`: exact-current-run unique-match requirements, ambiguity/staleness fallback, and sufficient neighbor-query padding/completeness guards. Reference-provider work follows persisted selected identities, uses source-scoped queries/import, keeps ensemble fallback, and avoids output overwrite.
 ## 2026-10-23 Target-optional resolver correction — IMPLEMENTED; live/science gates remain OPEN
 - Current target behavior supersedes earlier target-resolution descriptions for implementation behavior only: after coordinate-pair validation and existing empty-scope / negative-limit checks, a missing object ID, catalog source ID, and paired caller coordinates returns `method="not_requested"` before calibration/frame/header DB queries. MASTER pointing/header values are not target identity; `ra_requested` / `dec_requested` aliases are removed, while pointing/catalog-search aliases and Gaia search-center behavior remain unchanged.

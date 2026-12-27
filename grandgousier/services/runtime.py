@@ -10,9 +10,17 @@ from typing import Any, Iterable, Mapping, Sequence
 from grandgousier.config import field_archive_mapping, read_config_file
 
 from grandgousier.orchestration.field_archive import (
+    STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1,
     STAGE2_RECIPE_STAGE3_SCALE_V1,
     Stage3Policy,
     parse_stage3_policy,
+)
+from grandgousier.pipeline.recipe_contracts import SUPPORTED_STAGE2_RECIPES
+from grandgousier.observing_time import (
+    DEFAULT_LOCAL_DAY_BOUNDARY,
+    OperationalTimePolicy,
+    format_local_day_boundary,
+    observing_time_config,
 )
 from grandgousier.settings import get_settings
 
@@ -137,6 +145,9 @@ def _env_mapping(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
         "include_dates": "INCLUDE_DATES",
         "out_root": "OUT_ROOT",
         "plot_max_points": "PLOT_MAX_POINTS",
+        "site_timezones": "SITE_TIMEZONES",
+        "default_timezone": "DEFAULT_TIMEZONE",
+        "local_day_boundary": "LOCAL_DAY_BOUNDARY",
     }
     for key, suffix in names.items():
         value = env.get(_FIELD_ARCHIVE_ENV_PREFIX + suffix)
@@ -170,21 +181,47 @@ class FieldArchiveJobConfig:
     include_dates: tuple[str, ...] = ()
     out_root: str = "reports/field_archive"
     plot_max_points: int = 200
+    site_timezones: Mapping[str, str] = field(default_factory=dict)
+    default_timezone: str | None = None
+    local_day_boundary: str = DEFAULT_LOCAL_DAY_BOUNDARY
 
     def __post_init__(self) -> None:
         if not str(self.processed_root).strip():
             raise ValueError("processed_root is required")
         if int(self.field_id) < 1:
             raise ValueError("field_id must be positive")
-        if not str(self.catalog_name).strip():
+        if self.catalog_name is None or not str(self.catalog_name).strip():
             raise ValueError("catalog_name is required")
-        if not self.stage3_policies:
+        if self.stage2_recipe not in SUPPORTED_STAGE2_RECIPES:
+            raise ValueError(
+                f"Unsupported Stage-2 recipe {self.stage2_recipe!r}; "
+                f"supported: {', '.join(SUPPORTED_STAGE2_RECIPES)}"
+            )
+        if (
+            not self.stage3_policies
+            and self.stage2_recipe != STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
+        ):
             raise ValueError("At least one Stage-3 policy is required")
+        if (
+            self.stage3_policies
+            and self.stage2_recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
+        ):
+            raise ValueError("photometry_catalog_v1 does not accept Stage-3 policies")
         if int(self.plot_max_points) < 1:
             raise ValueError("plot_max_points must be >= 1")
         profile = str(self.instrument_profile).strip()
         if profile.casefold() not in {"auto", "master", "robophot"}:
             raise ValueError("instrument_profile must be one of: auto, MASTER, RoboPhot")
+        policy = OperationalTimePolicy(
+            site_timezones=self.site_timezones,
+            default_timezone=self.default_timezone,
+            local_day_boundary=self.local_day_boundary,
+        )
+        object.__setattr__(self, "site_timezones", dict(policy.site_timezones or {}))
+        object.__setattr__(self, "default_timezone", policy.default_timezone)
+        object.__setattr__(
+            self, "local_day_boundary", format_local_day_boundary(policy.local_day_boundary)
+        )
 
     @classmethod
     def from_sources(
@@ -207,15 +244,24 @@ class FieldArchiveJobConfig:
             "include_dates": (),
             "out_root": "reports/field_archive",
             "plot_max_points": 200,
+            "site_timezones": {},
+            "default_timezone": None,
+            "local_day_boundary": DEFAULT_LOCAL_DAY_BOUNDARY,
         }
         merged.update(_env_mapping(environ))
         if config_file is not None:
-            merged.update(field_archive_mapping(read_config_file(config_file)))
+            payload = read_config_file(config_file)
+            merged.update(field_archive_mapping(payload))
+            merged.update(observing_time_config(payload))
         if overrides:
             merged.update({key: value for key, value in overrides.items() if value is not None})
 
+        stage2_recipe = str(merged.get("stage2_recipe") or STAGE2_RECIPE_STAGE3_SCALE_V1)
+        required_keys = ["processed_root", "field_id", "catalog_name"]
+        if stage2_recipe != STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1:
+            required_keys.append("stage3_policies")
         missing = []
-        for key in ("processed_root", "field_id", "catalog_name", "stage3_policies"):
+        for key in required_keys:
             value = merged.get(key)
             if value is None or value == "" or value == () or value == []:
                 missing.append(key)
@@ -229,16 +275,21 @@ class FieldArchiveJobConfig:
             processed_root=str(merged["processed_root"]),
             field_id=int(merged["field_id"]),
             catalog_name=str(merged["catalog_name"]),
-            stage3_policies=_parse_policies(merged["stage3_policies"]),
+            stage3_policies=_parse_policies(merged.get("stage3_policies", ())),
             control_object_ids=_parse_int_list(merged.get("control_object_ids"), name="control_object_ids"),
             execute=_parse_bool(merged.get("execute", False), name="execute"),
             resume=_parse_bool(merged.get("resume", True), name="resume"),
             instrument_profile=str(merged.get("instrument_profile") or "MASTER"),
-            stage2_recipe=str(merged.get("stage2_recipe") or STAGE2_RECIPE_STAGE3_SCALE_V1),
+            stage2_recipe=stage2_recipe,
             exclude_dates=_parse_str_list(merged.get("exclude_dates")),
             include_dates=_parse_str_list(merged.get("include_dates")),
             out_root=str(merged.get("out_root") or "reports/field_archive"),
             plot_max_points=int(merged.get("plot_max_points", 200)),
+            site_timezones=merged.get("site_timezones") or {},
+            default_timezone=merged.get("default_timezone"),
+            local_day_boundary=str(
+                merged.get("local_day_boundary") or DEFAULT_LOCAL_DAY_BOUNDARY
+            ),
         )
 
     def workflow_kwargs(self) -> dict[str, Any]:
@@ -257,6 +308,9 @@ class FieldArchiveJobConfig:
             "include_dates": self.include_dates,
             "out_root": self.out_root,
             "plot_max_points": self.plot_max_points,
+            "site_timezones": dict(self.site_timezones),
+            "default_timezone": self.default_timezone,
+            "local_day_boundary": self.local_day_boundary,
         }
 
     def public_dict(self) -> dict[str, Any]:
@@ -275,6 +329,9 @@ class FieldArchiveJobConfig:
             "include_dates": list(self.include_dates),
             "out_root": self.out_root,
             "plot_max_points": self.plot_max_points,
+            "site_timezones": dict(self.site_timezones),
+            "default_timezone": self.default_timezone,
+            "local_day_boundary": self.local_day_boundary,
         }
 
     def fingerprint(self) -> str:

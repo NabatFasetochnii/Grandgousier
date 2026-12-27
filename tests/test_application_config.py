@@ -100,7 +100,16 @@ def test_field_archive_job_accepts_general_config_and_cli_override(tmp_path: Pat
 paths:
   processed_root: from_paths
   out_root: reports/from_config
+observing_time:
+  site_timezones:
+    KAO: Asia/Yekaterinburg
+    NORTH: Europe/Moscow
+  local_day_boundary: "11:30"
 field_archive:
+  site_timezones:
+    SOUTH: Asia/Tashkent
+  local_day_boundary: "12:30"
+  default_timezone: UTC
   field_id: 33
   catalog_name: shared
   execute: false
@@ -121,6 +130,11 @@ field_archive:
     assert config.field_id == 33
     assert config.stage3_policies[0].filter_name == "R"
     assert config.stage3_policies[0].reference_series_id == 89
+    assert config.site_timezones["KAO"] == "Asia/Yekaterinburg"
+    assert config.site_timezones["NORTH"] == "Europe/Moscow"
+    assert config.site_timezones["SOUTH"] == "Asia/Tashkent"
+    assert config.local_day_boundary == "12:30"
+    assert config.default_timezone == "UTC"
 
 
 def test_legacy_flat_field_archive_config_remains_supported(tmp_path: Path):

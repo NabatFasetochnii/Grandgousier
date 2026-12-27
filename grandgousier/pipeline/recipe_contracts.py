@@ -7,13 +7,19 @@ from grandgousier.astrometry.gaia_wcs_com import (
     GAIA_WCS_COM_ALGORITHM,
     GAIA_WCS_COM_POLICY,
 )
+from grandgousier.photometry.error_model import PHYSICAL_APERTURE_ERROR_MODEL
 
 
 STAGE2_RECIPE_STAGE3_SCALE_V1 = "stage3_scale_v1"
+STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1 = "photometry_catalog_v1"
 CURRENT_PIPELINE_RECIPE_VERSION = "field_pipeline_v10"
-SUPPORTED_STAGE2_RECIPES = (STAGE2_RECIPE_STAGE3_SCALE_V1,)
+SUPPORTED_STAGE2_RECIPES = (
+    STAGE2_RECIPE_STAGE3_SCALE_V1,
+    STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1,
+)
 
 READY_STAGE3_RECIPE = "READY_STAGE3_RECIPE"
+READY_STAGE2_RECIPE = "READY_STAGE2_RECIPE"
 RECIPE_MISMATCH = "RECIPE_MISMATCH"
 MISSING_PROVENANCE = "MISSING_PROVENANCE"
 
@@ -55,6 +61,31 @@ _STAGE3_SCALE_V1_PROCESS_KWARGS: dict[str, Any] = {
     "enable_spatial_ensemble": False,
 }
 
+_PHOTOMETRY_CATALOG_V1_PROCESS_KWARGS: dict[str, Any] = {
+    **_STAGE3_SCALE_V1_PROCESS_KWARGS,
+    "random_error_model": PHYSICAL_APERTURE_ERROR_MODEL,
+    "enable_detection_branch": False,
+    "require_detection_support": False,
+    "enable_psf_field_diagnostics": False,
+    "enable_photometric_frame_qc": False,
+    "enable_color_calibration": False,
+    "target_max_sep_arcsec": -1.0,
+    "export_target_light_curve": False,
+    "export_candidate_light_curves": False,
+    "export_candidate_plots": False,
+    "exclude_candidates_from_ensemble": False,
+    "candidate_ensemble_max_iterations": 1,
+    "candidate_ensemble_until_converged": False,
+    "enable_intrinsic_variability_candidates": False,
+    "enable_low_amplitude_intrinsic_candidates": False,
+    "skip_field_report": True,
+    "skip_object_qc": True,
+    "skip_target_resolution": True,
+    "enable_aperture_stability_qc": False,
+    "skip_random_error_validation": True,
+    "make_light_curve_summary": False,
+}
+
 
 @dataclass(frozen=True)
 class Stage2RecipeCompatibility:
@@ -68,6 +99,10 @@ class Stage2RecipeCompatibility:
     def ready(self) -> bool:
         return self.status == READY_STAGE3_RECIPE
 
+    @property
+    def stage2_ready(self) -> bool:
+        return self.status in {READY_STAGE3_RECIPE, READY_STAGE2_RECIPE}
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "required_recipe": self.required_recipe,
@@ -79,9 +114,14 @@ class Stage2RecipeCompatibility:
 
 
 def stage2_recipe_process_kwargs(recipe: str) -> dict[str, Any]:
-    if recipe != STAGE2_RECIPE_STAGE3_SCALE_V1:
+    if recipe == STAGE2_RECIPE_STAGE3_SCALE_V1:
+        values = dict(_STAGE3_SCALE_V1_PROCESS_KWARGS)
+    elif recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1:
+        values = dict(_PHOTOMETRY_CATALOG_V1_PROCESS_KWARGS)
+    else:
         raise ValueError(f"Unsupported Stage-2 recipe: {recipe}")
-    return dict(_STAGE3_SCALE_V1_PROCESS_KWARGS)
+    values["stage2_recipe"] = recipe
+    return values
 
 
 def assess_stage2_recipe_json(
@@ -104,7 +144,7 @@ def assess_stage2_recipe_json(
     reports 30 as a compatibility note rather than silently normalizing it.
     """
 
-    if required_recipe != STAGE2_RECIPE_STAGE3_SCALE_V1:
+    if required_recipe not in SUPPORTED_STAGE2_RECIPES:
         raise ValueError(f"Unsupported Stage-2 recipe: {required_recipe}")
     if not isinstance(recipe_json, Mapping) or not recipe_json:
         return Stage2RecipeCompatibility(
@@ -112,6 +152,9 @@ def assess_stage2_recipe_json(
             status=MISSING_PROVENANCE,
             mismatch_reasons=("missing:pipeline_runs.recipe_json",),
         )
+
+    if required_recipe == STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1:
+        return _assess_photometry_catalog_recipe_json(recipe_json)
 
     quality_policy = recipe_json.get("quality_policy")
     if not isinstance(quality_policy, Mapping):
@@ -247,6 +290,12 @@ def assess_stage2_recipe_json(
                     f"{field_name}:expected={_fmt(expected)},actual={_fmt(actual)}"
                 )
 
+    persisted_recipe = recipe_json.get("stage2_recipe")
+    if persisted_recipe is not None and str(persisted_recipe) != required_recipe:
+        mismatch.append(
+            f"stage2_recipe:expected={required_recipe},actual={_fmt(persisted_recipe)}"
+        )
+
     if missing:
         return Stage2RecipeCompatibility(
             required_recipe=required_recipe,
@@ -265,6 +314,141 @@ def assess_stage2_recipe_json(
         required_recipe=required_recipe,
         status=READY_STAGE3_RECIPE,
         compatibility_notes=tuple(notes),
+    )
+
+
+def _assess_photometry_catalog_recipe_json(
+    recipe_json: Mapping[str, Any],
+) -> Stage2RecipeCompatibility:
+    """Validate the explicit-catalog Stage-2-only recipe lineage."""
+
+    required_recipe = STAGE2_RECIPE_PHOTOMETRY_CATALOG_V1
+    missing: list[str] = []
+    mismatch: list[str] = []
+    required_values: tuple[tuple[str, Any, Any], ...] = (
+        ("stage2_recipe", recipe_json.get("stage2_recipe"), required_recipe),
+        (
+            "recipe_version",
+            recipe_json.get("recipe_version"),
+            CURRENT_PIPELINE_RECIPE_VERSION,
+        ),
+        ("photometry_estimator", recipe_json.get("photometry_estimator"), "adaptive_ellipse"),
+        (
+            "aperture_correction_plane_policy",
+            recipe_json.get("aperture_correction_plane_policy"),
+            "evidence",
+        ),
+        (
+            "random_error_model",
+            recipe_json.get("random_error_model"),
+            PHYSICAL_APERTURE_ERROR_MODEL,
+        ),
+        (
+            "astrometric_centering_algorithm",
+            recipe_json.get("astrometric_centering_algorithm"),
+            GAIA_WCS_COM_ALGORITHM,
+        ),
+        (
+            "require_detection_support",
+            recipe_json.get("require_detection_support"),
+            False,
+        ),
+        (
+            "enable_psf_field_diagnostics",
+            recipe_json.get("enable_psf_field_diagnostics"),
+            False,
+        ),
+        (
+            "enable_photometric_frame_qc",
+            recipe_json.get("enable_photometric_frame_qc"),
+            False,
+        ),
+        ("enable_color_calibration", recipe_json.get("enable_color_calibration"), False),
+        ("enable_spatial_ensemble", recipe_json.get("enable_spatial_ensemble"), False),
+        (
+            "exclude_candidates_from_ensemble",
+            recipe_json.get("exclude_candidates_from_ensemble"),
+            False,
+        ),
+        (
+            "export_candidate_light_curves",
+            recipe_json.get("export_candidate_light_curves"),
+            False,
+        ),
+        ("export_candidate_plots", recipe_json.get("export_candidate_plots"), False),
+        (
+            "enable_intrinsic_variability_candidates",
+            recipe_json.get("enable_intrinsic_variability_candidates"),
+            False,
+        ),
+        (
+            "enable_low_amplitude_intrinsic_candidates",
+            recipe_json.get("enable_low_amplitude_intrinsic_candidates"),
+            False,
+        ),
+        ("skip_field_report", recipe_json.get("skip_field_report"), True),
+        ("skip_object_qc", recipe_json.get("skip_object_qc"), True),
+        ("skip_target_resolution", recipe_json.get("skip_target_resolution"), True),
+        ("skip_aperture_stability_qc", recipe_json.get("skip_aperture_stability_qc"), True),
+        (
+            "skip_random_error_validation",
+            recipe_json.get("skip_random_error_validation"),
+            True,
+        ),
+        ("target_max_sep_arcsec", recipe_json.get("target_max_sep_arcsec"), -1.0),
+        ("export_target_light_curve", recipe_json.get("export_target_light_curve"), False),
+    )
+    for name, actual, expected in required_values:
+        if actual is None:
+            missing.append(f"missing:{name}")
+        elif not _semantic_equal(actual, expected):
+            mismatch.append(f"{name}:expected={_fmt(expected)},actual={_fmt(actual)}")
+
+    quality_policy = recipe_json.get("quality_policy")
+    if not isinstance(quality_policy, Mapping):
+        missing.append("missing:quality_policy")
+    else:
+        detection_enabled = quality_policy.get("detection_branch_enabled")
+        if detection_enabled is None:
+            missing.append("missing:quality_policy.detection_branch_enabled")
+        elif not _semantic_equal(detection_enabled, False):
+            mismatch.append(
+                "quality_policy.detection_branch_enabled:expected=false,"
+                f"actual={_fmt(detection_enabled)}"
+            )
+        centering_policy = quality_policy.get("astrometric_centering")
+        if not isinstance(centering_policy, Mapping):
+            missing.append("missing:quality_policy.astrometric_centering")
+        else:
+            expected_centering_policy = {
+                **GAIA_WCS_COM_POLICY,
+                "fwhm_header_unit": "arcsec",
+            }
+            for key, expected in expected_centering_policy.items():
+                actual = centering_policy.get(key)
+                field_name = f"quality_policy.astrometric_centering.{key}"
+                if actual is None:
+                    missing.append(f"missing:{field_name}")
+                elif not _semantic_equal(actual, expected):
+                    mismatch.append(
+                        f"{field_name}:expected={_fmt(expected)},actual={_fmt(actual)}"
+                    )
+
+    if missing:
+        return Stage2RecipeCompatibility(
+            required_recipe=required_recipe,
+            status=MISSING_PROVENANCE,
+            mismatch_reasons=tuple(missing + mismatch),
+        )
+    if mismatch:
+        return Stage2RecipeCompatibility(
+            required_recipe=required_recipe,
+            status=RECIPE_MISMATCH,
+            mismatch_reasons=tuple(mismatch),
+        )
+    return Stage2RecipeCompatibility(
+        required_recipe=required_recipe,
+        status=READY_STAGE2_RECIPE,
     )
 
 
