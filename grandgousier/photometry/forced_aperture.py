@@ -67,6 +67,8 @@ from grandgousier.db.models import (
     DetectionCatalogMatch,
     DetectionRun,
     DetectionRunFrame,
+    Object,
+    ObjectCatalogLink,
     SourceDetection,
 )
 from grandgousier.identity.object import get_or_create_object_for_catalog_source
@@ -955,6 +957,12 @@ def run_forced_aperture_photometry(
                 if update_processing_status:
                     frame.processing_status = FrameStatus.PHOTOMETRY_DONE
                 continue
+
+        _prefetch_object_identity_cache(
+            session,
+            catalog_source_ids=(source.catalog_source_id for _link, source in links),
+            object_cache=object_cache,
+        )
 
         adaptive_detections: list[dict[str, Any]] = []
         if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}:
@@ -2147,6 +2155,72 @@ def _select_frame_links_bounded(
         for link in link_rows
         if link.catalog_source_id in sources
     ]
+
+
+def _prefetch_object_identity_cache(
+    session: Session,
+    *,
+    catalog_source_ids: Iterable[int],
+    object_cache: dict[int, int],
+) -> int:
+    """Cache valid existing catalog links for one selected link scope.
+
+    Only IDs from the current frame's selected links are queried, and IDs already
+    resolved during this run are omitted.  The Object join deliberately excludes
+    dangling links: those remain cache misses and go through the canonical
+    resolver, which preserves its existing invalid-link error and rollback
+    behavior.
+    """
+
+    source_ids = sorted(
+        {
+            int(catalog_source_id)
+            for catalog_source_id in catalog_source_ids
+            if int(catalog_source_id) not in object_cache
+        }
+    )
+    if not source_ids:
+        return 0
+
+    execute = getattr(session, "execute", None)
+    if execute is None:
+        return 0
+
+    populated = 0
+    for offset in range(0, len(source_ids), FORCED_FRAME_LINK_FETCH_BATCH_SIZE):
+        source_id_batch = source_ids[offset : offset + FORCED_FRAME_LINK_FETCH_BATCH_SIZE]
+        statement = (
+            select(
+                ObjectCatalogLink.catalog_source_id.label("catalog_source_id"),
+                Object.object_id.label("object_id"),
+            )
+            .select_from(ObjectCatalogLink)
+            .join(Object, Object.object_id == ObjectCatalogLink.object_id)
+            .where(ObjectCatalogLink.catalog_source_id.in_(source_id_batch))
+            .order_by(ObjectCatalogLink.catalog_source_id)
+        )
+        result = execute(statement)
+        if result is None:
+            continue
+
+        mappings = result.mappings()
+        while True:
+            rows = mappings.fetchmany(FORCED_FRAME_LINK_FETCH_BATCH_SIZE)
+            if not rows:
+                break
+            for row in rows:
+                catalog_source_id = int(row["catalog_source_id"])
+                object_id = int(row["object_id"])
+                prior = object_cache.get(catalog_source_id)
+                if prior is not None and prior != object_id:
+                    raise RuntimeError(
+                        "multiple object identities found for catalog source: "
+                        f"catalog_source_id={catalog_source_id}"
+                    )
+                if prior is None:
+                    object_cache[catalog_source_id] = object_id
+                    populated += 1
+    return populated
 
 
 def _select_frame_links_bulk(
