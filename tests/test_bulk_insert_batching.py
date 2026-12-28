@@ -109,7 +109,7 @@ def test_measurement_copy_tuple_matches_column_order_and_serializes_flags() -> N
         "local_zp_correction": None,
         "centroid_dx_pix": None,
         "centroid_dy_pix": None,
-        "flags": {"z": 2, "a": "µ"},
+        "flags": {"z": 2, "a": {"text": 'µ, "quoted"', "none": None}},
     }
     copied = measurement_copy_tuple(row)
     assert len(copied) == len(MEASUREMENT_WRITE_COLUMNS)
@@ -117,7 +117,24 @@ def test_measurement_copy_tuple_matches_column_order_and_serializes_flags() -> N
     assert mapped["object_id"] == 1
     assert mapped["frame_id"] == 2
     assert mapped["calibration_version_id"] == 3
-    assert json.loads(mapped["flags"]) == {"a": "µ", "z": 2}
+    assert copied[3:-1] == (
+        10.0,
+        11.0,
+        100.0,
+        2.0,
+        15.0,
+        None,
+        0.02,
+        0.02,
+        None,
+        3.0,
+        20.0,
+        None,
+        None,
+        None,
+    )
+    assert mapped["flags"] == '{"a":{"none":null,"text":"µ, \\"quoted\\""},"z":2}'
+    assert json.loads(mapped["flags"]) == row["flags"]
 
 
 def test_measurement_copy_stage_streams_multiple_batches_and_single_direct_insert(monkeypatch) -> None:
@@ -411,6 +428,8 @@ def test_frame_catalog_copy_stage_direct_insert_after_replace(monkeypatch) -> No
 
 
 def test_measurement_direct_copy_writer_streams_rows_without_staging() -> None:
+    import json
+
     from grandgousier.db import measurement_io as module
 
     class FakeCopy:
@@ -465,11 +484,25 @@ def test_measurement_direct_copy_writer_streams_rows_without_staging() -> None:
             "object_id": 1,
             "frame_id": 2,
             "calibration_version_id": 3,
-            "flags": {"source": "test"},
+            "x": 10.5,
+            "y": 11.5,
+            "flux": 100.0,
+            "flux_err": 2.0,
+            "mag_inst": 15.0,
+            "mag_err": 0.02,
+            "mag_err_random": 0.02,
+            "aperture_radius_pix": 3.0,
+            "local_background": 20.0,
+            "centroid_dx_pix": -0.125,
+            "centroid_dy_pix": 0.25,
+            "flags": {
+                "source": "test",
+                "nested": {"text": 'µ, "quoted"', "none": None},
+            },
         }
     )
     writer = module.PostgresMeasurementDirectCopyWriter.create(FakeSession())
-    writer.append_rows([row, {**row, "object_id": 2}])
+    writer.append_rows([row, {**row, "object_id": 2, "flags": None}])
 
     assert writer.rows_written == 2
     assert writer.copy_batches == 1
@@ -485,6 +518,30 @@ def test_measurement_direct_copy_writer_streams_rows_without_staging() -> None:
         for value in copy_obj.rows
     ]
     assert len(copied_rows) == 2
+    assert copied_rows[0][0:3] == (1, 2, 3)
+    assert copied_rows[0][3:-1] == (
+        10.5,
+        11.5,
+        100.0,
+        2.0,
+        15.0,
+        None,
+        0.02,
+        0.02,
+        None,
+        3.0,
+        20.0,
+        None,
+        -0.125,
+        0.25,
+    )
+    assert copied_rows[0][-1] == (
+        '{"nested":{"none":null,"text":"µ, \\"quoted\\""},"source":"test"}'
+    )
+    assert json.loads(copied_rows[0][-1]) == row["flags"]
+    assert copied_rows[1][0:3] == (2, 2, 3)
+    assert copied_rows[1][3:-1] == copied_rows[0][3:-1]
+    assert copied_rows[1][-1] == "{}"
 
 
 def test_measurement_target_guard_accepts_base_and_rejects_derived() -> None:

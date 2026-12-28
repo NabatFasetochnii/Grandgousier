@@ -1,4 +1,5 @@
 import math
+from dataclasses import asdict
 
 import pytest
 
@@ -6,6 +7,25 @@ from grandgousier.photometry.error_model import (
     LEGACY_APERTURE_ERROR_MODEL,
     PHYSICAL_APERTURE_ERROR_MODEL,
     aperture_error_budget,
+)
+
+NULLABLE_BUDGET_FIELDS = (
+    "telescope_aperture_m",
+    "site_altitude_m",
+    "airmass",
+    "exptime_s",
+    "physical_flux_err_adu",
+    "legacy_flux_err_adu",
+    "physical_mag_err",
+    "legacy_mag_err",
+    "selected_flux_err_adu",
+    "selected_mag_err",
+    "physical_to_legacy_mag_err_ratio",
+    "source_poisson_fraction",
+    "aperture_background_fraction",
+    "background_estimate_fraction",
+    "fractional_floor_fraction",
+    "scintillation_fraction",
 )
 
 
@@ -107,6 +127,61 @@ def test_missing_detector_metadata_is_explicit_in_provenance():
     assert flags["random_error_model"] == PHYSICAL_APERTURE_ERROR_MODEL
     assert flags["random_error_gain_fallback_used"] is True
     assert flags["random_error_read_noise_fallback_used"] is True
+
+
+@pytest.mark.parametrize("model", [PHYSICAL_APERTURE_ERROR_MODEL, LEGACY_APERTURE_ERROR_MODEL])
+def test_budget_dict_and_flags_match_flat_dataclass_contract(model):
+    budget = aperture_error_budget(
+        net_flux_adu=10_000.0,
+        local_background_adu=100.0,
+        annulus_sigma_adu=20.0,
+        n_aperture_pixels=28,
+        n_annulus_pixels=200,
+        gain_e_per_adu=2.0,
+        read_noise_e=5.0,
+        model=model,
+        fractional_flux_floor=0.001,
+        scintillation_enabled=True,
+        telescope_aperture_m=0.60,
+        site_altitude_m=290.0,
+        airmass=1.2,
+        exptime_s=120.0,
+    )
+
+    expected = asdict(budget)
+    serialized = budget.to_dict()
+    flags = budget.to_flags(prefix="test_random_error_")
+
+    assert tuple(serialized) == tuple(expected)
+    assert serialized == expected
+    assert tuple(flags) == tuple(f"test_random_error_{key}" for key in expected)
+    assert flags == {f"test_random_error_{key}": value for key, value in expected.items()}
+    assert all(expected[field] is not None for field in NULLABLE_BUDGET_FIELDS)
+
+
+@pytest.mark.parametrize("model", [PHYSICAL_APERTURE_ERROR_MODEL, LEGACY_APERTURE_ERROR_MODEL])
+def test_budget_serialization_preserves_all_nullable_none_values(model):
+    budget = aperture_error_budget(
+        net_flux_adu=0.0,
+        local_background_adu=0.0,
+        annulus_sigma_adu=0.0,
+        n_aperture_pixels=1,
+        n_annulus_pixels=1,
+        gain_e_per_adu=1.0,
+        read_noise_e=0.0,
+        model=model,
+        telescope_aperture_m=None,
+        site_altitude_m=None,
+        airmass=None,
+        exptime_s=None,
+    )
+
+    expected = asdict(budget)
+    assert budget.to_dict() == expected
+    assert budget.to_flags() == {
+        f"random_error_{key}": value for key, value in expected.items()
+    }
+    assert all(expected[field] is None for field in NULLABLE_BUDGET_FIELDS)
 
 
 def test_scintillation_is_added_only_when_required_metadata_are_available():

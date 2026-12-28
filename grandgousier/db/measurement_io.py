@@ -34,6 +34,7 @@ MEASUREMENT_WRITE_COLUMNS = (
     "centroid_dy_pix",
     "flags",
 )
+_MEASUREMENT_FLAGS_INDEX = MEASUREMENT_WRITE_COLUMNS.index("flags")
 
 _MEASUREMENT_UPDATE_COLUMNS = tuple(
     column
@@ -158,16 +159,17 @@ def _driver_connection(sa_connection: Any) -> Any:
 def measurement_copy_tuple(row: dict[str, Any]) -> tuple[Any, ...]:
     """Return one COPY row in exactly :data:`MEASUREMENT_WRITE_COLUMNS` order."""
 
-    values = dict(row)
     # PostgreSQL's JSONB input function accepts JSON text. Serializing explicitly
     # avoids relying on psycopg adapter registration for plain Python dicts.
-    values["flags"] = json.dumps(
-        values.get("flags") or {},
+    flags = json.dumps(
+        row.get("flags") or {},
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
     )
-    return tuple(values.get(column) for column in MEASUREMENT_WRITE_COLUMNS)
+    values = list(map(row.get, MEASUREMENT_WRITE_COLUMNS))
+    values[_MEASUREMENT_FLAGS_INDEX] = flags
+    return tuple(values)
 
 
 @dataclass(slots=True)

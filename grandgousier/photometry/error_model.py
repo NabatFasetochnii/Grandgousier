@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any
 
 MAGNITUDE_ERROR_FACTOR = 2.5 / math.log(10.0)
@@ -62,7 +62,59 @@ class ApertureErrorBudget:
     scintillation_fraction: float | None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # Keep this mapping explicit: the current serialization contract is flat
+        # scalar/None fields, so avoid recursive dataclass/deep-copy overhead.
+        return {
+            "model": self.model,
+            "gain_e_per_adu": self.gain_e_per_adu,
+            "read_noise_e": self.read_noise_e,
+            "gain_fallback_used": self.gain_fallback_used,
+            "read_noise_fallback_used": self.read_noise_fallback_used,
+            "n_aperture_pixels": self.n_aperture_pixels,
+            "n_annulus_pixels": self.n_annulus_pixels,
+            "background_estimator_variance_factor": self.background_estimator_variance_factor,
+            "empirical_background_floor_enabled": self.empirical_background_floor_enabled,
+            "fractional_flux_floor": self.fractional_flux_floor,
+            "scintillation_enabled": self.scintillation_enabled,
+            "scintillation_available": self.scintillation_available,
+            "scintillation_fractional_sigma": self.scintillation_fractional_sigma,
+            "scintillation_coefficient": self.scintillation_coefficient,
+            "telescope_aperture_m": self.telescope_aperture_m,
+            "site_altitude_m": self.site_altitude_m,
+            "airmass": self.airmass,
+            "exptime_s": self.exptime_s,
+            "source_poisson_variance_adu2": self.source_poisson_variance_adu2,
+            "empirical_background_variance_adu2_per_pix": (
+                self.empirical_background_variance_adu2_per_pix
+            ),
+            "detector_sky_variance_adu2_per_pix": self.detector_sky_variance_adu2_per_pix,
+            "detector_read_variance_adu2_per_pix": self.detector_read_variance_adu2_per_pix,
+            "detector_background_variance_adu2_per_pix": (
+                self.detector_background_variance_adu2_per_pix
+            ),
+            "selected_background_variance_adu2_per_pix": (
+                self.selected_background_variance_adu2_per_pix
+            ),
+            "selected_background_variance_source": self.selected_background_variance_source,
+            "aperture_background_variance_adu2": self.aperture_background_variance_adu2,
+            "background_estimate_variance_adu2": self.background_estimate_variance_adu2,
+            "fractional_floor_variance_adu2": self.fractional_floor_variance_adu2,
+            "scintillation_variance_adu2": self.scintillation_variance_adu2,
+            "physical_total_variance_adu2": self.physical_total_variance_adu2,
+            "legacy_total_variance_adu2": self.legacy_total_variance_adu2,
+            "physical_flux_err_adu": self.physical_flux_err_adu,
+            "legacy_flux_err_adu": self.legacy_flux_err_adu,
+            "physical_mag_err": self.physical_mag_err,
+            "legacy_mag_err": self.legacy_mag_err,
+            "selected_flux_err_adu": self.selected_flux_err_adu,
+            "selected_mag_err": self.selected_mag_err,
+            "physical_to_legacy_mag_err_ratio": self.physical_to_legacy_mag_err_ratio,
+            "source_poisson_fraction": self.source_poisson_fraction,
+            "aperture_background_fraction": self.aperture_background_fraction,
+            "background_estimate_fraction": self.background_estimate_fraction,
+            "fractional_floor_fraction": self.fractional_floor_fraction,
+            "scintillation_fraction": self.scintillation_fraction,
+        }
 
     def to_flags(self, *, prefix: str = "random_error_") -> dict[str, Any]:
         return {f"{prefix}{key}": value for key, value in self.to_dict().items()}
