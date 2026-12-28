@@ -811,10 +811,11 @@ def _install_working_tap_responses(monkeypatch, gaia_query, *responses):
 @pytest.mark.parametrize(
     ("options", "expected_g", "expected_working_g", "expect_neighbors_proven"),
     [
-        ({}, None, 19.0, True),
+        ({}, 20.0, 19.0, True),
+        ({"auto_catalog_mag_limit": None}, None, 19.0, True),
         ({"auto_catalog_mag_limit": 18.0}, 18.0, 19.0, False),
-        ({"working_catalog_mag_limit": None}, None, None, True),
-        ({"auto_catalog_margin_arcmin": 0.01}, None, 19.0, False),
+        ({"working_catalog_mag_limit": None}, 20.0, None, True),
+        ({"auto_catalog_margin_arcmin": 0.01}, 20.0, 19.0, False),
     ],
 )
 def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
@@ -825,12 +826,21 @@ def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
     source_path, gaia, *_ = _install_auto_field_harness(
         monkeypatch, tmp_path, [_auto_series(1, 10)], {1: [101]}
     )
-    rows = [dict(source_id="9007199254740993", ra=0.0101, dec=0.0, phot_g_mean_mag=15.0)]
-    if expected_g is None:
-        rows.extend([
-            dict(source_id="9007199254740995", ra=0.011, dec=0.0, phot_g_mean_mag=21.0),
-            dict(source_id="9007199254740997", ra=0.012, dec=0.0, phot_g_mean_mag=None),
-        ])
+    all_rows = [
+        dict(source_id="9007199254740993", ra=0.0101, dec=0.0, phot_g_mean_mag=15.0),
+        dict(source_id="9007199254740995", ra=0.011, dec=0.0, phot_g_mean_mag=19.5),
+        dict(source_id="9007199254740997", ra=0.012, dec=0.0, phot_g_mean_mag=20.5),
+        dict(source_id="9007199254740999", ra=0.013, dec=0.0, phot_g_mean_mag=None),
+    ]
+    rows = [
+        row
+        for row in all_rows
+        if expected_g is None
+        or (
+            row["phot_g_mean_mag"] is not None
+            and row["phot_g_mean_mag"] <= expected_g
+        )
+    ]
     calls = _install_working_tap_responses(
         monkeypatch, gaia,
         ("fake_votable", gaia._TapResponse(rows=rows, format="votable", complete=True, query_status="OK")),
@@ -894,6 +904,9 @@ def test_auto_catalog_fetch_g_is_independent_of_measurement_limit(
     assert row["mag_limit"] == expected_g
     assert row["working_catalog_mag_limit"] == expected_working_g
     assert (row["logical_queries"], row["physical_parts"], row["provider_attempts"]) == (1, 1, 1)
+    if expected_g == 20.0:
+        assert "9007199254740995" in {item["source_id"] for item in rows}
+        assert "9007199254740997" not in {item["source_id"] for item in rows}
 
 
 @pytest.mark.parametrize("override", [None, 73])
@@ -1074,7 +1087,7 @@ def test_orchestration_execute_binds_and_records_real_stage2_recipe(
     assert policy["require_detection_support_requested"] is False
     assert policy["require_detection_support_effective"] is False
     assert policy["astrometric_centering"]["neighbor_completeness_proven"] is True
-    assert recipe["working_catalog_provenance"]["magnitude_limit"] is None
+    assert recipe["working_catalog_provenance"]["magnitude_limit"] == 20.0
     compatibility = assess_stage2_recipe_json(
         recipe, required_recipe="photometry_catalog_v1"
     )
@@ -1585,7 +1598,7 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
     assert first_provenance["elapsed_seconds"] >= 0.0
     assert first_provenance["logical_acquisitions"] == 1
     assert first_provenance["margin_arcmin"] == 2.0
-    assert first_provenance["magnitude_limit"] is None
+    assert first_provenance["magnitude_limit"] == 20.0
     assert result.catalog_results[0]["working_catalog_mag_limit"] == 19.0
     assert first_provenance["max_radius_deg"] == 1.0
     assert first_provenance["maxrec"] == 200_000
@@ -3166,7 +3179,7 @@ def test_offline_gaia_reuse_uses_only_completed_scoped_match_identities(
 ):
     result, observed, session = _run_offline_reuse(monkeypatch, tmp_path)
 
-    assert result.status == "DONE_WITH_WARNINGS"
+    assert result.status == "DONE"
     assert observed[0]["source_ids"] == ["77"]
     assert observed[0]["provenance"]["new_source_search_performed"] is False
     assert observed[0]["provenance"]["coverage_complete"] is False
@@ -3193,6 +3206,22 @@ def test_offline_gaia_reuse_uses_only_completed_scoped_match_identities(
     )
 
 
+def test_offline_gaia_reuse_rejects_old_unbounded_evidence_for_default_g20(
+    monkeypatch, tmp_path
+):
+    result, observed, _session = _run_offline_reuse(
+        monkeypatch,
+        tmp_path,
+        tap_mag_limit=20.0,
+    )
+
+    assert result.status == "FAILED_PRECONDITION_CATALOG"
+    assert observed == []
+    row = result.catalog_results[0]
+    assert row["reuse_compatible"] is False
+    assert row["refusal_reason"] == "QUERY_PROVENANCE_MISMATCH"
+
+
 def test_second_offline_gaia_reuse_accepts_matching_online_and_offline_history(
     monkeypatch, tmp_path
 ):
@@ -3209,7 +3238,7 @@ def test_second_offline_gaia_reuse_accepts_matching_online_and_offline_history(
         },
     )
 
-    assert result.status == "DONE_WITH_WARNINGS"
+    assert result.status == "DONE"
     assert observed[0]["source_ids"] == ["77"]
     assert observed[0]["provenance"]["new_source_search_performed"] is False
     assert observed[0]["provenance"]["coverage_complete"] is False
@@ -3552,7 +3581,7 @@ def test_offline_gaia_reuse_includes_target_only_with_canonical_row_and_scoped_l
         },
     )
 
-    assert result.status == "DONE_WITH_WARNINGS"
+    assert result.status == "DONE"
     assert observed[0]["source_ids"] == ["77", "88"]
     assert observed[0]["provenance"]["explicit_target_included"] is True
 

@@ -11,6 +11,7 @@ from types import ModuleType
 
 import numpy as np
 import pytest
+from astropy.table import MaskedColumn, Table
 
 from grandgousier.catalogs import gaia_query as gq
 
@@ -346,6 +347,71 @@ def test_provider_chain_uses_http_mirrors_before_esac(monkeypatch):
     assert providers[-1].name == "gaia_esac"
 
 
+def test_working_provider_chain_uses_astroquery_tap_with_esac_first(monkeypatch):
+    constructed = []
+
+    class _FakeTapConn:
+        def __init__(self, **kwargs):
+            self.connection_handler = kwargs["connhandler"]
+
+    class _FakeTapPlus:
+        def __init__(self, *, url, connhandler):
+            constructed.append({"url": url, "connhandler": connhandler})
+            self.url = url
+            self.connhandler = connhandler
+
+    astroquery_module = ModuleType("astroquery")
+    astroquery_module.__path__ = []
+    utils_module = ModuleType("astroquery.utils")
+    utils_module.__path__ = []
+    tap_module = ModuleType("astroquery.utils.tap")
+    tap_module.__path__ = []
+    core_module = ModuleType("astroquery.utils.tap.core")
+    conn_package = ModuleType("astroquery.utils.tap.conn")
+    conn_package.__path__ = []
+    conn_module = ModuleType("astroquery.utils.tap.conn.tapconn")
+    conn_module.TapConn = _FakeTapConn
+    core_module.TapPlus = _FakeTapPlus
+    astroquery_module.utils = utils_module
+    utils_module.tap = tap_module
+    tap_module.core = core_module
+    tap_module.conn = conn_package
+    conn_package.tapconn = conn_module
+    monkeypatch.setitem(sys.modules, "astroquery", astroquery_module)
+    monkeypatch.setitem(sys.modules, "astroquery.utils", utils_module)
+    monkeypatch.setitem(sys.modules, "astroquery.utils.tap", tap_module)
+    monkeypatch.setitem(sys.modules, "astroquery.utils.tap.core", core_module)
+    monkeypatch.setitem(sys.modules, "astroquery.utils.tap.conn", conn_package)
+    monkeypatch.setitem(sys.modules, "astroquery.utils.tap.conn.tapconn", conn_module)
+
+    providers = gq._build_gaia_working_catalog_providers(23)
+
+    assert [provider.name for provider in providers] == [
+        "gaia_esac",
+        "gaia_aip",
+        "gaia_ari",
+    ]
+    assert [item["url"] for item in constructed] == [
+        "https://gea.esac.esa.int/tap-server/tap",
+        "https://gaia.aip.de/tap",
+        "https://gaia.ari.uni-heidelberg.de/tap",
+    ]
+    assert [provider.client.url for provider in providers] == [
+        item["url"] for item in constructed
+    ]
+    handlers = [
+        item["connhandler"]._connection_handler.connection_handler
+        for item in constructed
+    ]
+    assert [handler.timeout_sec for handler in handlers] == [23.0, 23.0, 23.0]
+    connections = [handler.get_connection() for handler in handlers]
+    try:
+        assert [connection.timeout for connection in connections] == [23.0, 23.0, 23.0]
+    finally:
+        for connection in connections:
+            connection.close()
+
+
 def _working_row(source_id, ra, dec, g_mag):
     return gq._TapCsvRow(
         source_id=source_id,
@@ -429,6 +495,109 @@ def test_gaia_working_catalog_is_compact_deduplicated_and_source_id_sorted():
         json.dumps(catalog)
 
 
+def test_gaia_working_catalog_table_input_matches_row_api_with_masks_and_duplicates():
+    rows = [
+        _working_row("10", 360.0, 1.0, np.nan),
+        _working_row("10", -0.0, 1.0, 17.0),
+        _working_row("2", 4.0, 0.0, 15.0),
+        _working_row("2", 3.0, 0.0, 16.0),
+        _working_row("9007199254740993", -1.0, -1.0, np.nan),
+    ]
+    table = Table(
+        {
+            "source_id": np.asarray([10, 10, 2, 2, 9_007_199_254_740_993], dtype=np.int64),
+            "ra": np.asarray([360.0, -0.0, 4.0, 3.0, -1.0], dtype=np.float64),
+            "dec": np.asarray([1.0, 1.0, 0.0, 0.0, -1.0], dtype=np.float64),
+            "phot_g_mean_mag": MaskedColumn(
+                [np.nan, 17.0, 15.0, 16.0, np.nan],
+                mask=[True, False, False, False, False],
+            ),
+        },
+        masked=True,
+    )
+
+    row_catalog = gq.GaiaWorkingCatalog(rows)
+    table_catalog = gq.GaiaWorkingCatalog(table)
+
+    np.testing.assert_array_equal(table_catalog.source_ids, row_catalog.source_ids)
+    np.testing.assert_array_equal(table_catalog.ra_deg, row_catalog.ra_deg)
+    np.testing.assert_array_equal(table_catalog.dec_deg, row_catalog.dec_deg)
+    np.testing.assert_allclose(
+        table_catalog.g_mag, row_catalog.g_mag, equal_nan=True
+    )
+    assert table_catalog.source_ids.tolist() == [
+        "2",
+        "10",
+        "9007199254740993",
+    ]
+    assert table_catalog.ra_deg.tolist() == [3.0, 0.0, 359.0]
+    assert table_catalog.g_mag[:2].tolist() == [16.0, 17.0]
+    assert np.isnan(table_catalog.g_mag[2])
+    assert all(
+        not array.flags.writeable
+        for array in (
+            table_catalog.source_ids,
+            table_catalog.ra_deg,
+            table_catalog.dec_deg,
+            table_catalog.g_mag,
+        )
+    )
+
+    with pytest.raises(ValueError, match="invalid Gaia position"):
+        gq.GaiaWorkingCatalog(
+            Table(
+                {
+                    "source_id": np.asarray([1], dtype=np.int64),
+                    "ra": np.asarray([0.0]),
+                    "dec": np.asarray([91.0]),
+                    "phot_g_mean_mag": np.asarray([15.0]),
+                }
+            )
+        )
+
+    table_catalog.nearest_neighbor_separations(["2"])
+    assert table_catalog._nearest_neighbor_catalog is not None
+    assert table_catalog._nearest_neighbor_cache
+    table_catalog.clear()
+    assert len(table_catalog) == 0
+    assert table_catalog._nearest_neighbor_catalog is None
+    assert table_catalog._nearest_neighbor_cache == {}
+    table_catalog.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = table_catalog.source_ids
+
+
+def test_gaia_working_catalog_reuses_neighbor_results_until_clear(monkeypatch):
+    catalog = gq.GaiaWorkingCatalog(
+        [
+            _working_row("1", 10.0, 0.0, 15.0),
+            _working_row("2", 10.0 + 1.0 / 3600.0, 0.0, 16.0),
+            _working_row("3", 20.0, 0.0, 17.0),
+        ]
+    )
+    original_match = gq.SkyCoord.match_to_catalog_sky
+    match_calls = 0
+
+    def count_matches(self, *args, **kwargs):
+        nonlocal match_calls
+        match_calls += 1
+        return original_match(self, *args, **kwargs)
+
+    monkeypatch.setattr(gq.SkyCoord, "match_to_catalog_sky", count_matches)
+
+    first = catalog.nearest_neighbor_separations(["1", "2", "1", "missing"])
+    second = catalog.nearest_neighbor_separations(["2", "1", "missing"])
+
+    assert match_calls == 1
+    assert second == first
+    third = catalog.nearest_neighbor_separations(["3"])
+    assert match_calls == 2
+    assert third["3"] is not None
+    catalog.clear()
+    assert catalog._nearest_neighbor_catalog is None
+    assert catalog._nearest_neighbor_cache == {}
+
+
 def test_gaia_working_catalog_nearest_match_is_radius_bounded_and_wrap_safe():
     catalog = gq.GaiaWorkingCatalog(
         [
@@ -492,12 +661,233 @@ def test_fetch_gaia_working_catalog_is_read_only_json_safe_and_uses_async_tap(mo
     assert client.calls[0]["output_format"] == "votable"
     assert "launch_job_async" in type(client).__dict__
     query = client.calls[0]["query"]
-    assert "SELECT source_id, ra, dec, phot_g_mean_mag" in query
+    select = re.search(r"SELECT\s+(.*?)\s+FROM", query, flags=re.IGNORECASE | re.DOTALL)
+    assert select is not None
+    assert [column.strip().casefold() for column in select.group(1).split(",")] == [
+        "source_id",
+        "ra",
+        "dec",
+        "phot_g_mean_mag",
+    ]
+    assert query.upper().count("CIRCLE(") == 1
+    assert query.upper().count("CONTAINS(") == 1
     assert "TOP" not in query.upper()
     assert diagnostics["logical_queries"] == 1
     assert diagnostics["physical_parts"] == 1
     assert diagnostics["rows_received"] == 1
     assert json.loads(json.dumps(diagnostics))["unique_sources"] == 1
+
+
+def test_working_fetch_protocol_probe_preserves_astropy_int64_source_id():
+    class _AstroqueryLikeJob:
+        def __init__(self):
+            self._phase = "COMPLETED"
+
+        def get_phase(self, *, update=False):
+            assert update is False
+            return self._phase
+
+        def get_results(self):
+            return Table(
+                {
+                    "source_id": np.asarray([9_007_199_254_740_993], dtype=np.int64),
+                    "ra": np.asarray([12.0], dtype=np.float64),
+                    "dec": np.asarray([-3.0], dtype=np.float64),
+                    "phot_g_mean_mag": np.asarray([15.1], dtype=np.float64),
+                }
+            )
+
+    client = _ScriptedAsyncTapClient([_AstroqueryLikeJob()])
+    catalog, diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(12.0, -3.0, 0.5)],
+            max_radius_deg=1.0,
+            providers=[_working_provider(client)],
+            require_complete_coverage=False,
+        )
+    )
+
+    assert catalog.source_ids.tolist() == ["9007199254740993"]
+    assert diagnostics["rows_received"] == 1
+
+
+def test_complete_coverage_rejects_completed_phase_without_query_status():
+    class _CompletedButStatuslessJob:
+        _phase = "COMPLETED"
+
+        def get_phase(self, *, update=False):
+            assert update is False
+            return self._phase
+
+        def get_results(self):
+            return [_working_row("9007199254740992", 12.0, -3.0, 15.1)]
+
+    rejected = _ScriptedAsyncTapClient([_CompletedButStatuslessJob()])
+    accepted = _ScriptedAsyncTapClient(
+        [_AsyncTapJob([_working_row("9007199254740993", 12.0, -3.0, 15.1)])]
+    )
+
+    catalog, diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(12.0, -3.0, 0.5)],
+            max_radius_deg=1.0,
+            providers=[
+                _working_provider(rejected, "first"),
+                _working_provider(accepted, "second"),
+            ],
+            require_complete_coverage=True,
+        )
+    )
+
+    assert catalog.source_ids.tolist() == ["9007199254740993"]
+    assert len(rejected.calls) == len(accepted.calls) == 1
+    assert diagnostics["provider_attempts"] == 2
+    assert diagnostics["provider_failures"][0]["provider"] == "first"
+    assert "9007199254740992" not in json.dumps(diagnostics)
+
+
+def test_tap_result_capture_preserves_query_status_from_same_response():
+    class _Response:
+        def __init__(self, body):
+            self.body = body
+            self.read_calls = 0
+            self.status = 200
+            self.reason = "OK"
+
+        def read(self, *_args, **_kwargs):
+            self.read_calls += 1
+            return self.body
+
+        def getheaders(self):
+            return []
+
+    class _ConnectionHandler:
+        def __init__(self):
+            self.calls = []
+            self.response = _Response(_VOTABLE_OK)
+
+        def execute_tapget(self, subcontext, **_kwargs):
+            self.calls.append(subcontext)
+            return self.response
+
+    class _AstroqueryLikeJob:
+        def __init__(self, connection_handler, source_id):
+            self.connHandler = connection_handler
+            self.source_id = source_id
+            self._phase = "COMPLETED"
+            self._results = None
+
+        def get_phase(self, *, update=False):
+            assert update is False
+            return self._phase
+
+        def get_results(self):
+            if self._results is None:
+                response = self.connHandler.execute_tapget(
+                    "/async/job-id/results/result"
+                )
+                response.read()
+                self._results = Table(
+                    {
+                        "source_id": np.asarray(
+                            [self.source_id], dtype=np.int64
+                        ),
+                        "ra": np.asarray([123.5], dtype=np.float64),
+                        "dec": np.asarray([-22.25], dtype=np.float64),
+                        "phot_g_mean_mag": np.asarray([15.1], dtype=np.float64),
+                    }
+                )
+            return self._results
+
+    connection_handler = _ConnectionHandler()
+    result_capture = gq._TapJobConnectionAdapter(connection_handler)
+    jobs = [
+        _AstroqueryLikeJob(result_capture, 6_917_529_027_641_081_856),
+        _AstroqueryLikeJob(result_capture, 9_007_199_254_740_993),
+    ]
+
+    class _EagerClient:
+        def __init__(self, jobs):
+            self.jobs = list(jobs)
+
+        async def launch_job_async(
+            self, _query, *, maxrec, dump_to_file, output_format
+        ):
+            assert maxrec == 200_000
+            assert dump_to_file is False
+            assert output_format == "votable"
+            # Stock TapPlus with background=False may download before returning
+            # its Job, so the per-client adapter must already capture this body.
+            job = self.jobs.pop(0)
+            job.get_results()
+            return job
+
+    client = _EagerClient(jobs)
+    client._grandgousier_result_capture = result_capture
+    first_catalog, first_diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(123.5, -22.25, 0.5)],
+            max_radius_deg=1.0,
+            providers=[_working_provider(client)],
+            require_complete_coverage=True,
+        )
+    )
+    second_catalog, second_diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(123.5, -22.25, 0.5)],
+            max_radius_deg=1.0,
+            providers=[_working_provider(client)],
+            require_complete_coverage=True,
+        )
+    )
+
+    assert first_catalog.source_ids.tolist() == ["6917529027641081856"]
+    assert second_catalog.source_ids.tolist() == ["9007199254740993"]
+    assert connection_handler.calls == [
+        "/async/job-id/results/result",
+        "/async/job-id/results/result",
+    ]
+    assert connection_handler.response.read_calls == 2
+    assert first_diagnostics["coverage_complete"] is True
+    assert second_diagnostics["coverage_complete"] is True
+
+
+@pytest.mark.parametrize("query_status", [None, "ERROR"])
+def test_working_fetch_discards_rows_without_explicit_success_before_fallback(query_status):
+    rejected = _ScriptedAsyncTapClient(
+        [
+            _AsyncTapJob(
+                [_working_row("9007199254740992", 12.0, -3.0, 15.1)],
+                query_status=query_status,
+            )
+        ]
+    )
+    accepted = _ScriptedAsyncTapClient(
+        [
+            _AsyncTapJob(
+                [_working_row("9007199254740993", 12.0, -3.0, 15.1)],
+                query_status="OK",
+            )
+        ]
+    )
+
+    catalog, diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(12.0, -3.0, 0.5)],
+            max_radius_deg=1.0,
+            providers=[
+                _working_provider(rejected, "first"),
+                _working_provider(accepted, "second"),
+            ],
+            require_complete_coverage=True,
+        )
+    )
+
+    assert catalog.source_ids.tolist() == ["9007199254740993"]
+    assert len(rejected.calls) == len(accepted.calls) == 1
+    assert diagnostics["provider_attempts"] == 2
+    assert diagnostics["provider_failures"][0]["provider"] == "first"
+    assert "9007199254740992" not in json.dumps(diagnostics)
 
 
 def test_fetch_reports_raw_and_exact_unique_footprints():

@@ -7,6 +7,7 @@ from grandgousier.astrometry.gaia_wcs_com import (
     GAIA_WCS_COM_ALGORITHM,
     GAIA_WCS_COM_POLICY,
 )
+from grandgousier.catalogs.gaia_query import GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT
 from grandgousier.photometry.error_model import PHYSICAL_APERTURE_ERROR_MODEL
 
 
@@ -239,8 +240,15 @@ def assess_stage2_recipe_json(
     ):
         if not isinstance(catalog_provenance, Mapping) or "magnitude_limit" not in catalog_provenance:
             missing.append("missing:working_catalog_provenance.magnitude_limit")
-        elif catalog_provenance["magnitude_limit"] is not None:
-            mismatch.append("working_catalog_provenance.magnitude_limit:expected=null")
+        elif not _semantic_equal(
+            catalog_provenance["magnitude_limit"],
+            GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT,
+        ):
+            mismatch.append(
+                "working_catalog_provenance.magnitude_limit:expected="
+                f"{_fmt(GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT)},"
+                f"actual={_fmt(catalog_provenance['magnitude_limit'])}"
+            )
         required_values += (
             (
                 "quality_policy.require_detection_support_effective",
@@ -427,6 +435,22 @@ def _assess_photometry_catalog_recipe_json(
             missing.append(f"missing:{name}")
         elif not _semantic_equal(actual, expected):
             mismatch.append(f"{name}:expected={_fmt(expected)},actual={_fmt(actual)}")
+
+    catalog_provenance = recipe_json.get("working_catalog_provenance")
+    if recipe_json.get("automatic_gaia_catalog") is True or isinstance(
+        catalog_provenance, Mapping
+    ):
+        if not isinstance(catalog_provenance, Mapping) or "magnitude_limit" not in catalog_provenance:
+            missing.append("missing:working_catalog_provenance.magnitude_limit")
+        elif not _semantic_equal(
+            catalog_provenance["magnitude_limit"],
+            GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT,
+        ):
+            mismatch.append(
+                "working_catalog_provenance.magnitude_limit:expected="
+                f"{_fmt(GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT)},"
+                f"actual={_fmt(catalog_provenance['magnitude_limit'])}"
+            )
 
     quality_policy = recipe_json.get("quality_policy")
     if not isinstance(quality_policy, Mapping):

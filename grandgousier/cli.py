@@ -12,7 +12,10 @@ from pathlib import Path
 
 from grandgousier import __version__
 from grandgousier.astrometry.gaia_wcs_com import GAIA_WCS_COM_POLICY
-from grandgousier.catalogs.gaia_query import GAIA_WORKING_CATALOG_DEFAULT_MAXREC
+from grandgousier.catalogs.gaia_query import (
+    GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT,
+    GAIA_WORKING_CATALOG_DEFAULT_MAXREC,
+)
 from grandgousier.db.init_db import init_db, reset_db
 from grandgousier.db.session import make_session_factory
 from grandgousier.logging_config import configure_logging
@@ -1792,8 +1795,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_process_path.set_defaults(auto_catalog_query=True)
     p_process_path.add_argument("--auto-catalog-margin-arcmin", type=float, default=2.0, help="Gaia cone margin for auto catalog generation")
     p_process_path.add_argument(
-        "--auto-catalog-mag-limit", type=float, default=None,
-        help="Optional Gaia TAP G limit; default has no G filter, independent of working selection.",
+        "--auto-catalog-mag-limit", type=float,
+        default=GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT,
+        help=(
+            "Gaia TAP G limit (default G <= 20.0), independent of the G <= 19 "
+            "working selection."
+        ),
     )
     p_process_path.add_argument(
         "--auto-catalog-max-rows-per-frame",

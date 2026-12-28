@@ -85,9 +85,17 @@ def test_unknown_recipe_key_and_centering_algorithm_fail_before_archive_scan(mon
 def test_automatic_stage2_recipe_checks_fetch_limit_and_effective_science_veto():
     recipe = _recipe_json()
     recipe["automatic_gaia_catalog"] = True
-    recipe["working_catalog_provenance"] = {"magnitude_limit": None}
+    recipe["working_catalog_provenance"] = {"magnitude_limit": 20.0}
     recipe["quality_policy"]["require_detection_support_effective"] = False
     assert assess_stage2_recipe_json(recipe).ready
+
+    recipe["working_catalog_provenance"]["magnitude_limit"] = None
+    old_unbounded = assess_stage2_recipe_json(recipe)
+    assert old_unbounded.status == RECIPE_MISMATCH
+    assert any(
+        "working_catalog_provenance.magnitude_limit:expected=20.0" in reason
+        for reason in old_unbounded.mismatch_reasons
+    )
 
     recipe["quality_policy"]["require_detection_support_effective"] = True
     veto = assess_stage2_recipe_json(recipe)
@@ -138,6 +146,44 @@ def test_photometry_catalog_recipe_is_stage2_ready_and_disables_excluded_callbac
     assert recipe["skip_target_resolution"] is True
     assert recipe["skip_random_error_validation"] is True
     assert recipe["make_light_curve_summary"] is False
+
+
+def test_automatic_photometry_catalog_recipe_requires_g20_fetch_limit():
+    recipe = _stage2_recipe_kwargs("photometry_catalog_v1")
+    recipe.update(
+        {
+            "automatic_gaia_catalog": True,
+            "working_catalog_provenance": {"magnitude_limit": 20.0},
+            "recipe_version": "field_pipeline_v10",
+            "skip_aperture_stability_qc": True,
+            "quality_policy": {
+                "detection_branch_enabled": True,
+                "astrometric_centering": {
+                    **GAIA_WCS_COM_POLICY,
+                    "fwhm_header_unit": "arcsec",
+                    "neighbor_completeness_proven": False,
+                },
+            },
+        }
+    )
+
+    ready = assess_stage2_recipe_json(
+        recipe,
+        required_recipe="photometry_catalog_v1",
+    )
+    assert ready.status == READY_STAGE2_RECIPE
+
+    recipe["working_catalog_provenance"]["magnitude_limit"] = None
+    old_unbounded = assess_stage2_recipe_json(
+        recipe,
+        required_recipe="photometry_catalog_v1",
+    )
+    assert old_unbounded.status == RECIPE_MISMATCH
+    assert any(
+        "working_catalog_provenance.magnitude_limit:expected=20.0"
+        in reason
+        for reason in old_unbounded.mismatch_reasons
+    )
 
 
 def test_centering_policy_cli_options_are_available_with_canonical_defaults():
@@ -192,6 +238,16 @@ def test_centering_policy_cli_options_are_available_with_canonical_defaults():
         assert configured.dynamic_aperture_factor == 0.8
         assert configured.dynamic_crowding_factor == 1.3
         assert configured.fwhm_header_unit == "pix"
+
+
+def test_process_archive_cli_and_api_default_to_automatic_g20():
+    parser = build_parser()
+    args = parser.parse_args(["process-archive-path", "--path", "."])
+
+    assert args.auto_catalog_mag_limit == 20.0
+    assert signature(auto_process.process_archive_path).parameters[
+        "auto_catalog_mag_limit"
+    ].default == 20.0
 
 
 def test_photometry_catalog_recipe_is_available_on_archive_parsers():

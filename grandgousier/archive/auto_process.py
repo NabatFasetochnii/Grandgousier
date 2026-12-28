@@ -74,7 +74,10 @@ from grandgousier.calibration.photometric_policy import (
     resolve_color_calibration_policy,
 )
 from grandgousier.catalogs import reference_photometry as reference_photometry_module
-from grandgousier.catalogs.gaia_query import GAIA_WORKING_CATALOG_DEFAULT_MAXREC
+from grandgousier.catalogs.gaia_query import (
+    GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT,
+    GAIA_WORKING_CATALOG_DEFAULT_MAXREC,
+)
 from grandgousier.catalogs.gaia_uws import safe_server_message
 from grandgousier.catalogs.reference_photometry import (
     create_reference_photometry_csv,
@@ -534,7 +537,7 @@ def process_archive_path(
     color_index: str | None = None,
     auto_catalog_query: bool = True,
     auto_catalog_margin_arcmin: float = 2.0,
-    auto_catalog_mag_limit: float | None = None,
+    auto_catalog_mag_limit: float | None = GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT,
     auto_catalog_max_rows_per_frame: int = GAIA_WORKING_CATALOG_DEFAULT_MAXREC,
     auto_catalog_query_mode: str = "frame_union",
     auto_catalog_max_radius_deg: float | None = None,
@@ -1760,9 +1763,14 @@ def process_archive_path(
                         result.warnings.append(
                             f"series_id={series['series_id']} science_status={science_status} total_points={summary.total_points} accepted_points={summary.accepted_points}"
                         )
-                elif pipeline_result.status in {"DONE", "DONE_WITH_WARNINGS"}:
+                elif make_light_curve_summary and pipeline_result.status in {
+                    "DONE",
+                    "DONE_WITH_WARNINGS",
+                }:
                     pipe_row["science_status"] = "NO_LIGHT_CURVE_SUMMARY"
-                    result.warnings.append(f"series_id={series['series_id']} science_status=NO_LIGHT_CURVE_SUMMARY")
+                    result.warnings.append(
+                        f"series_id={series['series_id']} science_status=NO_LIGHT_CURVE_SUMMARY"
+                    )
                 result.pipeline_results.append(pipe_row)
             except Exception as exc:  # noqa: BLE001 - batch command reports per-series failures.
                 field_promoted_source_ids.update(current_series_promoted_source_ids)

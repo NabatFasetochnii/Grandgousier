@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import gzip
+import http.client
 import inspect
 import io
 import json
@@ -43,6 +45,9 @@ GAIA_DR3_RELEASE = "DR3"
 GAIA_DR3_TABLE = "gaiadr3.gaia_source"
 GAIA_WORKING_CATALOG_COLUMNS = ("source_id", "ra", "dec", "phot_g_mean_mag")
 GAIA_WORKING_CATALOG_DEFAULT_MAXREC = 200_000
+# Automatic archive acquisition is bounded at G<=20.  The low-level fetch API
+# intentionally keeps ``mag_limit=None`` as its explicit unbounded mode.
+GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT = 20.0
 
 _GAIA_MAX_COVER_GROUPS = 8
 # Margin for spherical arithmetic on binary64 angles (0.36 microarcsec).
@@ -116,6 +121,8 @@ class GaiaWorkingCatalog:
         "_closed",
         "_dec_deg",
         "_g_mag",
+        "_nearest_neighbor_cache",
+        "_nearest_neighbor_catalog",
         "_online_field_coverage",
         "_ra_deg",
         "_source_ids",
@@ -126,12 +133,16 @@ class GaiaWorkingCatalog:
         self._closed = False
         self._spatial_index = None
         unique: dict[str, tuple[float, float, float]] = {}
-        for row in rows:
-            source_id, ra, dec, g_mag = _normalise_working_catalog_row(row)
-            candidate = (ra, dec, g_mag)
-            previous = unique.get(source_id)
-            if previous is None or _working_row_order(candidate) < _working_row_order(previous):
-                unique[source_id] = candidate
+        table_columns = _working_catalog_table_columns(rows)
+        if table_columns is None:
+            for row in rows:
+                source_id, ra, dec, g_mag = _normalise_working_catalog_row(row)
+                candidate = (ra, dec, g_mag)
+                previous = unique.get(source_id)
+                if previous is None or _working_row_order(candidate) < _working_row_order(previous):
+                    unique[source_id] = candidate
+        else:
+            _merge_working_catalog_table_rows(unique, table_columns)
         self._set_arrays(unique)
 
     @classmethod
@@ -146,6 +157,8 @@ class GaiaWorkingCatalog:
 
     def _set_arrays(self, rows: Mapping[str, tuple[float, float, float]]) -> None:
         self._spatial_index = None
+        self._nearest_neighbor_catalog = None
+        self._nearest_neighbor_cache: dict[int, float | None] = {}
         self._online_field_coverage: tuple[frozenset[int], str] | None = None
         source_ids = sorted(rows, key=lambda source_id: (int(source_id), source_id))
         width = max((len(source_id) for source_id in source_ids), default=1)
@@ -611,24 +624,39 @@ class GaiaWorkingCatalog:
         if len(self._source_ids) < 2 or not valid:
             return output
 
-        catalog_coordinates = SkyCoord(
-            ra=self._ra_deg * u.deg,
-            dec=self._dec_deg * u.deg,
-            frame="icrs",
-        )
-        target_indices = np.asarray([index for _source_id, index in valid], dtype=np.int64)
-        target_coordinates = SkyCoord(
-            ra=self._ra_deg[target_indices] * u.deg,
-            dec=self._dec_deg[target_indices] * u.deg,
-            frame="icrs",
-        )
-        _nearest_indices, separations, _ = target_coordinates.match_to_catalog_sky(
-            catalog_coordinates,
-            nthneighbor=2,
-        )
-        for (source_id, _index), separation in zip(valid, separations.arcsec, strict=True):
-            value = float(separation)
-            output[source_id] = value if math.isfinite(value) else None
+        if self._nearest_neighbor_catalog is None:
+            self._nearest_neighbor_catalog = SkyCoord(
+                ra=self._ra_deg * u.deg,
+                dec=self._dec_deg * u.deg,
+                frame="icrs",
+            )
+        uncached = [
+            (source_id, index)
+            for source_id, index in valid
+            if index not in self._nearest_neighbor_cache
+        ]
+        if uncached:
+            target_indices = np.asarray(
+                [index for _source_id, index in uncached], dtype=np.int64
+            )
+            target_coordinates = SkyCoord(
+                ra=self._ra_deg[target_indices] * u.deg,
+                dec=self._dec_deg[target_indices] * u.deg,
+                frame="icrs",
+            )
+            _nearest_indices, separations, _ = target_coordinates.match_to_catalog_sky(
+                self._nearest_neighbor_catalog,
+                nthneighbor=2,
+            )
+            for (_source_id, index), separation in zip(
+                uncached, separations.arcsec, strict=True
+            ):
+                value = float(separation)
+                self._nearest_neighbor_cache[index] = (
+                    value if math.isfinite(value) else None
+                )
+        for source_id, index in valid:
+            output[source_id] = self._nearest_neighbor_cache[index]
         return output
 
 
@@ -650,6 +678,49 @@ class _TapIncompleteResponseError(RuntimeError):
 
 class _TapQueryStatusError(RuntimeError):
     """A TAP protocol error with only its bounded, sanitized INFO detail."""
+
+
+class _AstroqueryBoundedConnectionHandler:
+    """Per-client connection factory with connect/read and job budgets.
+
+    Astroquery's documented ``TapPlus`` constructor accepts a per-client
+    connection handler, but its stock handler creates ``http.client`` sockets
+    without a timeout.  This small handler keeps astroquery's TAP/UWS machinery
+    and only supplies bounded sockets; it does not alter process-wide socket or
+    SSL state.
+    """
+
+    def __init__(self, host: str, port: int, sslport: int, timeout_sec: float):
+        self.host = host
+        self.port = int(port)
+        self.sslport = int(sslport)
+        self.timeout_sec = float(timeout_sec)
+        self.deadline: float | None = None
+
+    def begin_request_budget(self) -> None:
+        self.deadline = time.monotonic() + self.timeout_sec
+
+    def _remaining_timeout(self) -> float:
+        if self.deadline is None:
+            return self.timeout_sec
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Gaia TAP request budget exhausted")
+        return min(self.timeout_sec, remaining)
+
+    def get_connection(
+        self, *, ishttps: bool = False, cookie: Any = None, verbose: bool = False
+    ):
+        if ishttps or cookie is not None:
+            return self.get_connection_secure(verbose)
+        return http.client.HTTPConnection(self.host, self.port, timeout=self._remaining_timeout())
+
+    def get_connection_secure(self, verbose: bool = False):
+        return http.client.HTTPSConnection(
+            self.host,
+            self.sslport,
+            timeout=self._remaining_timeout(),
+        )
 
 
 class _HttpCsvTapClient:
@@ -876,6 +947,115 @@ def _tap_response_text(response: Any) -> str:
         return body.decode(getattr(response, "encoding", None) or "utf-8", errors="strict")
     except (LookupError, UnicodeDecodeError):
         raise RuntimeError("TAP async phase response was not valid text") from None
+
+
+_TAP_INFO_TAG_RE = re.compile(
+    rb"<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?INFO\b[^>]{0,8192}>",
+    flags=re.IGNORECASE,
+)
+
+
+def _tap_info_attribute(tag: bytes, name: bytes) -> str | None:
+    match = re.search(
+        rb"\b" + name + rb"\s*=\s*(['\"])(.*?)\1",
+        tag,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if match is None:
+        return None
+    try:
+        return match.group(2).decode("ascii", errors="strict").strip().upper()
+    except UnicodeDecodeError:
+        return None
+
+
+def _scan_tap_query_status(chunks: Iterable[bytes]) -> str | None:
+    carry = b""
+    for chunk in chunks:
+        if not chunk:
+            continue
+        data = carry + chunk
+        for match in _TAP_INFO_TAG_RE.finditer(data):
+            if _tap_info_attribute(match.group(0), b"name") == "QUERY_STATUS":
+                return _tap_info_attribute(match.group(0), b"value")
+        carry = data[-8192:]
+    return None
+
+
+def _extract_tap_query_status(body: bytes) -> str | None:
+    """Read only QUERY_STATUS from the same bounded result body."""
+
+    if body[:2] == b"\x1f\x8b":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(body), mode="rb") as stream:
+                return _scan_tap_query_status(
+                    iter(lambda: stream.read(64 * 1024), b"")
+                )
+        except (EOFError, OSError):
+            return None
+    return _scan_tap_query_status(
+        body[offset:offset + 64 * 1024] for offset in range(0, len(body), 64 * 1024)
+    )
+
+
+def _is_tap_result_subcontext(subcontext: Any) -> bool:
+    path = str(subcontext).split("?", maxsplit=1)[0].rstrip("/")
+    return path.endswith("/results/result")
+
+
+class _TapResultResponseAdapter:
+    """Capture QUERY_STATUS while leaving astroquery's result read untouched."""
+
+    def __init__(self, response: Any, status_owner: Any):
+        self._response = response
+        self._status_owner = status_owner
+
+    def read(self, *args, **kwargs):
+        body = self._response.read(*args, **kwargs)
+        if isinstance(body, str):
+            body = body.encode(getattr(self._response, "encoding", None) or "utf-8")
+        if isinstance(body, bytes):
+            status = _extract_tap_query_status(body)
+            if status is not None:
+                setattr(self._status_owner, "_grandgousier_query_status", status)
+        return body
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+
+class _TapJobConnectionAdapter:
+    """Per-client/per-job wrapper for one astroquery TAP result response."""
+
+    def __init__(self, connection_handler: Any):
+        self._connection_handler = connection_handler
+        self._grandgousier_query_status: str | None = None
+
+    def execute_tapget(self, subcontext: Any, *args, **kwargs):
+        response = self._connection_handler.execute_tapget(subcontext, *args, **kwargs)
+        if _is_tap_result_subcontext(subcontext):
+            return _TapResultResponseAdapter(response, self)
+        return response
+
+    def reset_query_status(self) -> None:
+        self._grandgousier_query_status = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection_handler, name)
+
+
+def _attach_tap_result_capture(job: Any) -> None:
+    connection_handler = getattr(job, "connHandler", None)
+    if connection_handler is None or not callable(
+        getattr(connection_handler, "execute_tapget", None)
+    ):
+        return
+    if isinstance(connection_handler, _TapJobConnectionAdapter):
+        return
+    try:
+        job.connHandler = _TapJobConnectionAdapter(connection_handler)
+    except Exception:  # noqa: BLE001 - test doubles may expose a read-only handler.
+        return
 
 
 _GAIA_TAP_COLUMNS = ("source_id", "ra", "dec", "phot_g_mean_mag")
@@ -1232,9 +1412,10 @@ async def fetch_gaia_working_catalog(
     Diagnostics count one logical field query separately from physical spatial
     parts; provider retries are counted in ``provider_attempts``. All diagnostics
     contain only JSON-safe scalars/lists/dicts.
-    Field acquisition requires ``require_complete_coverage=True``: a TAP part with
-    no completion proof fails over to another provider. Protocol probes can inspect
-    status-less CSV rows without reporting those rows as complete coverage.
+    With ``require_complete_coverage=True``, every accepted TAP part requires
+    ``QUERY_STATUS=OK`` captured from the TAP result response. Protocol probes
+    may accept status-less rows only with ``require_complete_coverage=False`` and
+    mark the resulting coverage as unproven.
     """
 
     radius_limit = _gaia_working_radius_limit(max_radius_deg)
@@ -1361,18 +1542,88 @@ async def fetch_gaia_working_catalog(
     raise GaiaWorkingCatalogFetchError(diagnostics) from None
 
 
-def _build_gaia_working_catalog_providers(timeout_sec: float) -> list[_GaiaTapProvider]:
-    """Return an async-TAP provider without touching files or a database."""
+def _build_bounded_astroquery_client(
+    TapPlus: Any, *, url: str, timeout_sec: float | None
+) -> Any:
+    if timeout_sec is None:
+        return TapPlus(url=url)
+    try:
+        timeout = float(timeout_sec)
+    except (TypeError, ValueError):
+        raise ValueError("Gaia TAP timeout must be finite and positive") from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Gaia TAP timeout must be finite and positive")
 
+    from astroquery.utils.tap.conn.tapconn import TapConn
+
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Gaia TAP provider URL must be an HTTP(S) URL")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise ValueError("Gaia TAP provider URL has an invalid port") from None
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if not path_parts:
+        server_context, tap_context = "", ""
+    elif len(path_parts) == 1:
+        server_context, tap_context = f"/{path_parts[0]}", ""
+    else:
+        server_context = "/" + "/".join(path_parts[:-1])
+        tap_context = f"/{path_parts[-1]}"
+
+    connection_handler = _AstroqueryBoundedConnectionHandler(
+        parsed.hostname,
+        port,
+        port if parsed.scheme == "https" else 443,
+        timeout,
+    )
+    tap_connection = TapConn(
+        ishttps=parsed.scheme == "https",
+        host=parsed.hostname,
+        server_context=server_context,
+        tap_context=tap_context,
+        port=port,
+        sslport=port if parsed.scheme == "https" else 443,
+        connhandler=connection_handler,
+    )
+    result_capture = _TapJobConnectionAdapter(tap_connection)
+    client = TapPlus(
+        url=url,
+        connhandler=result_capture,
+    )
+    setattr(client, "_grandgousier_result_capture", result_capture)
+    setattr(client, "_grandgousier_timeout_handler", connection_handler)
+    return client
+
+
+def _build_gaia_working_catalog_providers(timeout_sec: float) -> list[_GaiaTapProvider]:
+    """Return the ordered astroquery TAP providers for working-catalog acquisition."""
+
+    try:
+        from astroquery.utils.tap.core import TapPlus
+    except Exception as exc:  # pragma: no cover - environment dependent
+        raise RuntimeError(
+            "Gaia working-catalog acquisition requires astroquery. Install it with: "
+            "python -m pip install astroquery"
+        ) from exc
+
+    # Keep the default path on the installed astroquery/Astropy TAP and result
+    # handling.  Providers are tried sequentially per bounded spatial part;
+    # construction itself performs no query or filesystem operation.
     endpoints = (
-        ("gaia_aip_async", "https://gaia.aip.de/tap"),
-        ("gaia_ari_async", "https://gaia.ari.uni-heidelberg.de/tap"),
-        ("gaia_esac_async", "https://gea.esac.esa.int/tap-server/tap"),
+        ("gaia_esac", "https://gea.esac.esa.int/tap-server/tap"),
+        ("gaia_aip", "https://gaia.aip.de/tap"),
+        ("gaia_ari", "https://gaia.ari.uni-heidelberg.de/tap"),
     )
     return [
         _GaiaTapProvider(
             name=name,
-            client=_HttpAsyncTapClient(url, timeout_sec=timeout_sec),
+            client=_build_bounded_astroquery_client(
+                TapPlus,
+                url=url,
+                timeout_sec=timeout_sec,
+            ),
         )
         for name, url in endpoints
     ]
@@ -1505,8 +1756,25 @@ def _gaia_cover_separation_deg(ra1: float, dec1: float, ra2: float, dec2: float)
     return math.degrees(math.atan2(cross, dot))
 
 
-def _normalise_working_catalog_row(row: Any) -> tuple[str, float, float, float]:
-    source_id_value = _working_row_value(row, "source_id")
+def _working_catalog_table_columns(rows: Any) -> tuple[Any, ...] | None:
+    """Return working-catalog columns without materialising Astropy Row objects."""
+
+    column_names = getattr(rows, "colnames", None)
+    if column_names is None:
+        return None
+    try:
+        if not set(GAIA_WORKING_CATALOG_COLUMNS).issubset(column_names):
+            return None
+        columns = tuple(rows[name] for name in GAIA_WORKING_CATALOG_COLUMNS)
+        row_count = len(rows)
+        if any(len(column) != row_count for column in columns):
+            return None
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    return columns
+
+
+def _normalise_working_catalog_source_id(source_id_value: Any) -> str:
     if isinstance(source_id_value, bytes):
         try:
             source_id_value = source_id_value.decode("ascii")
@@ -1522,6 +1790,78 @@ def _normalise_working_catalog_row(row: Any) -> tuple[str, float, float, float]:
         raise TypeError("TAP response contains an invalid Gaia source_id")
     if re.fullmatch(r"[0-9]+", source_id) is None:
         raise ValueError("TAP response contains an invalid Gaia source_id")
+    return source_id
+
+
+def _normalise_working_catalog_source_column(column: Any) -> list[str]:
+    values = np.ma.asarray(column)
+    if values.ndim != 1:
+        raise TypeError("TAP response contains an invalid Gaia source_id")
+    mask = np.ma.getmaskarray(values)
+    if values.dtype.kind in "iu":
+        if np.any(mask):
+            raise TypeError("TAP response contains an invalid Gaia source_id")
+        if values.dtype.kind == "i" and np.any(values.data < 0):
+            raise ValueError("TAP response contains an invalid Gaia source_id")
+        return np.asarray(values.data).astype(str).tolist()
+    return [
+        _normalise_working_catalog_source_id(value)
+        for value in values
+    ]
+
+
+def _normalise_working_catalog_column(column: Any, *, required: bool) -> np.ndarray:
+    values = np.ma.asarray(column)
+    if values.ndim != 1:
+        raise ValueError("TAP response contains an invalid Gaia position")
+    if values.dtype.kind in "biuf":
+        mask = np.ma.getmaskarray(values)
+        if required and np.any(mask):
+            raise ValueError("TAP response contains an invalid Gaia position")
+        numbers = np.asarray(values.data, dtype=np.float64).copy()
+        invalid = ~np.isfinite(numbers)
+        if required and np.any(invalid):
+            raise ValueError("TAP response contains an invalid Gaia position")
+        if not required:
+            numbers[mask | invalid] = math.nan
+        numbers[numbers == 0.0] = 0.0
+        return numbers
+
+    numbers = np.empty(len(values), dtype=np.float64)
+    for index, value in enumerate(values):
+        number = _working_numeric_value(value, required=required)
+        numbers[index] = math.nan if number is None else number
+    return numbers
+
+
+def _normalise_working_catalog_table_rows(
+    columns: tuple[Any, ...],
+) -> Iterable[tuple[str, float, float, float]]:
+    source_column, ra_column, dec_column, g_column = columns
+    source_ids = _normalise_working_catalog_source_column(source_column)
+    ra_values = _normalise_working_catalog_column(ra_column, required=True) % 360.0
+    dec_values = _normalise_working_catalog_column(dec_column, required=True)
+    if np.any((dec_values < -90.0) | (dec_values > 90.0)):
+        raise ValueError("TAP response contains an invalid Gaia position")
+    g_values = _normalise_working_catalog_column(g_column, required=False)
+    return zip(source_ids, ra_values, dec_values, g_values, strict=True)
+
+
+def _merge_working_catalog_table_rows(
+    rows_by_id: dict[str, tuple[float, float, float]],
+    columns: tuple[Any, ...],
+) -> None:
+    for source_id, ra, dec, g_mag in _normalise_working_catalog_table_rows(columns):
+        candidate = (float(ra), float(dec), float(g_mag))
+        previous = rows_by_id.get(source_id)
+        if previous is None or _working_row_order(candidate) < _working_row_order(previous):
+            rows_by_id[source_id] = candidate
+
+
+def _normalise_working_catalog_row(row: Any) -> tuple[str, float, float, float]:
+    source_id = _normalise_working_catalog_source_id(
+        _working_row_value(row, "source_id")
+    )
 
     ra = _working_numeric_value(_working_row_value(row, "ra"), required=True)
     dec = _working_numeric_value(_working_row_value(row, "dec"), required=True)
@@ -1689,7 +2029,22 @@ async def _call_async_job_results(job: Any) -> Any:
 
 
 def _tap_result_status(job: Any, results: Any = None) -> str | None:
-    objects = (getattr(job, "response", None), job, getattr(results, "meta", None), results)
+    captured_status = getattr(job, "_grandgousier_query_status", None)
+    if captured_status is None:
+        captured_status = getattr(
+            getattr(job, "connHandler", None),
+            "_grandgousier_query_status",
+            None,
+        )
+    if captured_status is not None:
+        return str(captured_status).strip().upper()
+    objects = (
+        getattr(job, "response", None),
+        job,
+        getattr(job, "connHandler", None),
+        getattr(results, "meta", None),
+        results,
+    )
     for value in objects:
         if isinstance(value, Mapping):
             for key, status in value.items():
@@ -1701,6 +2056,29 @@ def _tap_result_status(job: Any, results: Any = None) -> str | None:
             status = getattr(value, "query_status", None)
             if status is not None:
                 return str(status).strip().upper()
+    return None
+
+
+def _tap_job_phase(job: Any) -> str | None:
+    """Read a completed astroquery UWS phase without issuing another request."""
+
+    get_phase = getattr(job, "get_phase", None)
+    if callable(get_phase):
+        try:
+            phase = get_phase(update=False)
+        except TypeError:
+            try:
+                phase = get_phase()
+            except Exception:  # noqa: BLE001 - status probing must not replace a query failure.
+                phase = None
+        except Exception:  # noqa: BLE001 - status probing must not replace a query failure.
+            phase = None
+        if phase is not None:
+            return str(phase).strip().upper()
+    for name in ("phase", "_phase"):
+        phase = getattr(job, name, None)
+        if phase is not None:
+            return str(phase).strip().upper()
     return None
 
 
@@ -1769,15 +2147,27 @@ async def _query_gaia_working_catalog_part(
         client = provider.client
         method = getattr(client, "launch_job_async", None)
         if not callable(method):
+            method = getattr(client, "launch_job", None)
+        if not callable(method):
             _record_provider_failure(
                 diagnostics,
                 provider_name,
-                RuntimeError("async TAP provider does not expose launch_job_async"),
+                RuntimeError("TAP provider does not expose a supported launch method"),
             )
             continue
         diagnostics["provider_attempts"] += 1
         rows = None
         try:
+            result_capture = getattr(client, "_grandgousier_result_capture", None)
+            if result_capture is not None:
+                reset_query_status = getattr(result_capture, "reset_query_status", None)
+                if callable(reset_query_status):
+                    reset_query_status()
+            begin_request_budget = getattr(client, "_grandgousier_timeout_handler", None)
+            if begin_request_budget is not None:
+                begin_request_budget = getattr(begin_request_budget, "begin_request_budget", None)
+                if callable(begin_request_budget):
+                    begin_request_budget()
             query = _build_gaia_working_catalog_adql(
                 table_name=provider.table_name, cone=cone, band=band, mag_limit=mag_limit
             )
@@ -1787,6 +2177,8 @@ async def _query_gaia_working_catalog_part(
                 return overflow(provider_name, status)
             if status == "ERROR":
                 raise _TapQueryStatusError("TAP async job reports QUERY_STATUS=ERROR")
+            if require_complete_coverage and status is not None and status != "OK":
+                raise _TapQueryStatusError("TAP async job reports an unsupported QUERY_STATUS")
 
             response = getattr(job, "response", None)
             if isinstance(response, _TapResponse) and not response.complete:
@@ -1795,6 +2187,7 @@ async def _query_gaia_working_catalog_part(
                     query_status=response.query_status,
                 )
 
+            _attach_tap_result_capture(job)
             results = await _call_async_job_results(job)
             job_status = _tap_result_status(job)
             result_status = _tap_result_status(None, results)
@@ -1804,6 +2197,16 @@ async def _query_gaia_working_catalog_part(
                 if _is_tap_overflow_status(status):
                     return overflow(provider_name, status)
             status = result_status or job_status
+            if status == "ERROR":
+                raise _TapQueryStatusError("TAP async result reports QUERY_STATUS=ERROR")
+            if require_complete_coverage and status != "OK":
+                raise _TapQueryStatusError("TAP async result reports an unsupported QUERY_STATUS")
+            phase = _tap_job_phase(job)
+            if phase is not None and phase != "COMPLETED":
+                raise _TapIncompleteResponseError(
+                    "TAP async job did not reach COMPLETED",
+                    query_status=phase,
+                )
             response = getattr(job, "response", None)
             if isinstance(response, _TapResponse) and not response.complete:
                 raise _TapIncompleteResponseError(
@@ -1822,9 +2225,13 @@ async def _query_gaia_working_catalog_part(
                 raise _TapIncompleteResponseError(
                     "Gaia TAP response exceeded MAXREC despite reporting success"
                 )
-            if status != "OK" or (
-                isinstance(response, _TapResponse) and response.format != "votable"
-            ):
+            if status != "OK":
+                if require_complete_coverage:
+                    raise _TapIncompleteResponseError(
+                        "Gaia TAP response has no explicit QUERY_STATUS=OK"
+                    )
+                diagnostics["coverage_complete"] = False
+            if isinstance(response, _TapResponse) and response.format != "votable":
                 if require_complete_coverage:
                     raise _TapIncompleteResponseError(
                         "Gaia TAP response does not prove a complete bounded result"

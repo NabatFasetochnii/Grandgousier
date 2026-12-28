@@ -626,6 +626,117 @@ def test_multiple_current_alias_heads_without_explicit_ids_refuse_automatic_choi
         )
 
 
+def test_required_recipe_selects_the_one_compatible_head_before_ambiguity_resolution(
+    monkeypatch,
+) -> None:
+    import grandgousier.interseries.planning as planning
+    from grandgousier.pipeline.recipe_contracts import (
+        RECIPE_MISMATCH,
+        READY_STAGE3_RECIPE,
+        Stage2RecipeCompatibility,
+    )
+
+    rows = [
+        _science_head(1, 101, logical_name="science_compatible", recipe_json={"head": "good"}),
+        _science_head(1, 102, logical_name="science_incompatible", recipe_json={"head": "bad"}),
+    ]
+    assessed = []
+
+    def assess(recipe_json, *, required_recipe):
+        assessed.append((recipe_json["head"], required_recipe))
+        if recipe_json["head"] == "good":
+            return Stage2RecipeCompatibility(
+                required_recipe=required_recipe,
+                status=READY_STAGE3_RECIPE,
+            )
+        return Stage2RecipeCompatibility(
+            required_recipe=required_recipe,
+            status=RECIPE_MISMATCH,
+            mismatch_reasons=("photometry_estimator:expected=adaptive_ellipse,actual=circular",),
+        )
+
+    monkeypatch.setattr(planning, "assess_stage2_recipe_json", assess)
+
+    selected = planning._load_series_candidates(
+        _AliasHeadSession(rows),
+        field_id=7,
+        instrument_unit_id=None,
+        filter_name=None,
+        catalog_name=None,
+        required_stage2_recipe="stage3_scale_v1",
+    )
+
+    assert [(row["series_id"], row["calibration_version_id"]) for row in selected] == [(1, 101)]
+    assert assessed == [("good", "stage3_scale_v1"), ("bad", "stage3_scale_v1")]
+
+
+def test_required_recipe_keeps_two_compatible_heads_as_an_explicit_conflict(
+    monkeypatch,
+) -> None:
+    import grandgousier.interseries.planning as planning
+    from grandgousier.pipeline.recipe_contracts import (
+        READY_STAGE3_RECIPE,
+        Stage2RecipeCompatibility,
+    )
+
+    monkeypatch.setattr(
+        planning,
+        "assess_stage2_recipe_json",
+        lambda _recipe_json, *, required_recipe: Stage2RecipeCompatibility(
+            required_recipe=required_recipe,
+            status=READY_STAGE3_RECIPE,
+        ),
+    )
+
+    with pytest.raises(ValueError, match=r"101.*science_a.*102.*science_b"):
+        planning._load_series_candidates(
+            _AliasHeadSession(
+                [
+                    _science_head(1, 101, logical_name="science_a", recipe_json={"head": "a"}),
+                    _science_head(1, 102, logical_name="science_b", recipe_json={"head": "b"}),
+                ]
+            ),
+            field_id=7,
+            instrument_unit_id=None,
+            filter_name=None,
+            catalog_name=None,
+            required_stage2_recipe="stage3_scale_v1",
+        )
+
+
+@pytest.mark.parametrize("compatibility_status", ["RECIPE_MISMATCH", "MISSING_PROVENANCE"])
+def test_required_recipe_reports_no_compatible_head_as_a_diagnostic(
+    monkeypatch, compatibility_status
+) -> None:
+    import grandgousier.interseries.planning as planning
+    from grandgousier.pipeline.recipe_contracts import Stage2RecipeCompatibility
+
+    monkeypatch.setattr(
+        planning,
+        "assess_stage2_recipe_json",
+        lambda _recipe_json, *, required_recipe: Stage2RecipeCompatibility(
+            required_recipe=required_recipe,
+            status=compatibility_status,
+            mismatch_reasons=("diagnostic",),
+        ),
+    )
+
+    [row] = planning._load_series_candidates(
+        _AliasHeadSession(
+            [_science_head(1, 101, recipe_json={"head": compatibility_status})]
+        ),
+        field_id=7,
+        instrument_unit_id=None,
+        filter_name=None,
+        catalog_name=None,
+        required_stage2_recipe="stage3_scale_v1",
+    )
+
+    assert row["calibration_version_id"] is None
+    assert row["_selection_status"] == compatibility_status
+    assert row["_recipe_compatibility"].status == compatibility_status
+
+
 def test_explicit_one_head_per_series_selects_requested_candidates() -> None:
     from grandgousier.interseries.planning import _load_series_candidates
 

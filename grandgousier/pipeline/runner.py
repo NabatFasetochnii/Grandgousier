@@ -56,6 +56,7 @@ from grandgousier.calibration.photometric_frame_qc import (
 from grandgousier.calibration.provenance import stamp_calibration_product
 from grandgousier.catalogs.frame_match import match_catalog_to_frames
 from grandgousier.catalogs.gaia_query import (
+    GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT,
     GaiaWorkingCatalog,
     promote_selected_gaia_sources,
 )
@@ -582,6 +583,14 @@ def _working_catalog_neighbor_completeness_proven(
     ):
         return False
 
+    magnitude_limit = provenance.get("magnitude_limit")
+    magnitude_complete = (
+        magnitude_limit is None
+        or (
+            (parsed_magnitude_limit := _optional_float(magnitude_limit)) is not None
+            and parsed_magnitude_limit >= GAIA_AUTOMATIC_CATALOG_DEFAULT_MAG_LIMIT
+        )
+    )
     return (
         provenance.get("provenance_version") == WORKING_GAIA_CATALOG_PROVENANCE_VERSION
         and provenance.get("catalog_name") == "gaia_dr3"
@@ -592,7 +601,7 @@ def _working_catalog_neighbor_completeness_proven(
         and provenance.get("new_source_search_performed") is True
         and provenance.get("partial_rows_discarded") is False
         and "magnitude_limit" in provenance
-        and provenance["magnitude_limit"] is None
+        and magnitude_complete
         and provenance.get("reuse_mode") is None
         and field_id is not None
         and provenance.get("field_id") == field_id

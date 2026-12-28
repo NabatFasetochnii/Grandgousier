@@ -112,6 +112,8 @@ class _Storage:
             assert binds["detection_run_id_1"] == _RUN_IDS["SOURCE_DETECTION"]
             assert binds["frame_id_1"] in (_FRAME_ID, [_FRAME_ID])
             return _Rows(list(self.detections.values()))
+        if columns == ("catalog_source_id", "object_id"):
+            return _Rows([])
         if "object_id" in columns:  # Gaia promotion checks for existing associations.
             assert not self.sources
             return _Rows([])
@@ -310,7 +312,9 @@ def test_recipe_gaia_tap_through_real_forced_measurement(
         storage, root=tmp_path, exact_paths=[path], execute=True, series_ids=[_SERIES_ID],
         required_field_id=_FIELD_ID, out_root="", no_file_log=True, auto_reference_photometry=False,
         make_light_curve_summary=False, **stage2_recipe_process_kwargs("stage3_scale_v1"),
-        **({"auto_catalog_mag_limit": tap_limit} if tap_limit is not None else {}),
+        # Pass None explicitly so this case continues to exercise the
+        # low-level unbounded API contract rather than the automatic G20 default.
+        auto_catalog_mag_limit=tap_limit,
     )
     assert len(outcomes) == 1, result.pipeline_results
     assert outcomes[0].status == "DONE"

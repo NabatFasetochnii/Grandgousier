@@ -228,7 +228,7 @@ def test_field_archive_execute_binds_recipe_and_reaches_pipeline_config(
     assert payload["batches"][0]["action"] == ("RESUME_INCOMPLETE" if resume else "RUN_NEW")
     assert payload["batches"][0]["operational_date"] == "2024-01-01"
     assert payload["catalog_name"] == "gaia_dr3"
-    assert fixture.seen.automatic == [(7, fixture.frame_ids, None)]
+    assert fixture.seen.automatic == [(7, fixture.frame_ids, 20.0)]
     assert not fixture.seen.existing
     [(config, sources)] = fixture.seen.configs
     assert sources == {_SOURCE_ID}
@@ -286,7 +286,7 @@ def test_direct_archive_cli_preserves_catalog_and_detection_support_intent(
         assert sources is None
         assert config.skip_detection_catalog_match
     else:
-        assert fixture.seen.automatic == [(7, fixture.frame_ids, None)]
+        assert fixture.seen.automatic == [(7, fixture.frame_ids, 20.0)]
         assert not fixture.seen.existing
         assert sources == {_SOURCE_ID}
         assert not config.skip_detection and not config.skip_catalog_frame_match
@@ -399,7 +399,7 @@ def test_stage1_cli_hands_off_only_selected_products(
         assert config.skip_detection_catalog_match
     else:
         assert requested["catalog_name"] is None
-        assert fixture.seen.automatic == [(7, fixture.frame_ids, None)]
+        assert fixture.seen.automatic == [(7, fixture.frame_ids, 20.0)]
         assert not fixture.seen.existing
         assert sources == {_SOURCE_ID}
         assert not config.skip_detection and not config.skip_catalog_frame_match

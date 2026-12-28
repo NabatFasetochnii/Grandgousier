@@ -655,6 +655,17 @@ def test_working_catalog_neighbors_are_in_memory_and_completeness_is_provenance_
         with gaia_query.GaiaWorkingCatalog(rows) as unbound:
             assert not proven(unbound, provenance)
 
+    catalog, provenance = prepare(0.19, mag_limit=20.0)
+    with catalog:
+        assert provenance["magnitude_limit"] == 20.0
+        assert proven(catalog, provenance)
+        assert not proven(catalog, dict(provenance, fetch_complete=False))
+        assert not proven(catalog, dict(provenance, coverage_complete=False))
+        assert not proven(
+            catalog,
+            dict(provenance, reuse_mode="completed_pipeline_catalog_match"),
+        )
+
     catalog, provenance = prepare(0.15)
     with catalog:
         assert not proven(catalog, provenance)

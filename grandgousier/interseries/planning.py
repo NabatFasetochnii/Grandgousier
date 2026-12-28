@@ -13,6 +13,7 @@ from grandgousier.pipeline.recipe_contracts import (
     MISSING_PROVENANCE,
     READY_STAGE2_RECIPE,
     RECIPE_MISMATCH,
+    Stage2RecipeCompatibility,
     assess_stage2_recipe_json,
 )
 
@@ -197,6 +198,7 @@ def build_interseries_plan(
         filter_name=filter_name,
         catalog_name=catalog_name,
         science_calibration_version_ids=science_calibration_version_ids,
+        required_stage2_recipe=required_stage2_recipe,
     )
 
     calibration_ids = sorted(
@@ -242,16 +244,22 @@ def build_interseries_plan(
             status = "NO_USABLE_OBJECTS"
         else:
             status = "READY"
-        if cv_id is not None and required_stage2_recipe is not None:
+        compatibility = row.get("_recipe_compatibility")
+        if (
+            compatibility is None
+            and cv_id is not None
+            and required_stage2_recipe is not None
+        ):
             compatibility = assess_stage2_recipe_json(
                 row.get("recipe_json"),
                 required_recipe=required_stage2_recipe,
             )
+        if compatibility is not None:
             recipe_compatibility = compatibility.status
             recipe_mismatch_reasons = compatibility.mismatch_reasons
             recipe_compatibility_notes = compatibility.compatibility_notes
             provenance_source = compatibility.provenance_source
-            if status == "READY":
+            if cv_id is not None and status == "READY":
                 if compatibility.status == RECIPE_MISMATCH:
                     status = RECIPE_MISMATCH
                 elif compatibility.status == MISSING_PROVENANCE:
@@ -359,6 +367,7 @@ def _load_series_candidates(
     filter_name: str | None,
     catalog_name: str | None,
     science_calibration_version_ids: list[int] | None = None,
+    required_stage2_recipe: str | None = None,
 ) -> list[dict[str, Any]]:
     explicit_ids = _normalize_science_calibration_version_ids(science_calibration_version_ids)
     clauses = ["fs.field_id = :field_id"]
@@ -581,21 +590,42 @@ def _load_series_candidates(
                 catalog_name=catalog_name,
             )
         ]
-        if len(scoped_heads) > 1:
-            rendered = "; ".join(
-                f"{head['calibration_version_id']} (logical_name={head.get('alias_logical_name')!r})"
-                for head in sorted(
-                    scoped_heads,
-                    key=lambda item: (
-                        int(item["calibration_version_id"]),
-                        str(item.get("alias_logical_name") or ""),
+        if required_stage2_recipe is not None:
+            assessed_heads = [
+                (
+                    head,
+                    assess_stage2_recipe_json(
+                        head.get("recipe_json"),
+                        required_recipe=required_stage2_recipe,
                     ),
                 )
-            )
-            raise ValueError(
-                f"Series {series_id} has multiple current SCIENCE alias heads in scope: {rendered}. "
-                "Supply --science-calibration-version-id explicitly."
-            )
+                for head in scoped_heads
+            ]
+            compatible_heads = [
+                {**head, "_recipe_compatibility": compatibility}
+                for head, compatibility in assessed_heads
+                if compatibility.stage2_ready
+            ]
+            if len(compatible_heads) > 1:
+                _raise_ambiguous_science_heads(series_id, compatible_heads)
+            if compatible_heads:
+                result.append(_candidate_row({**base, **compatible_heads[0]}))
+                continue
+            if assessed_heads:
+                diagnostic = _recipe_selection_diagnostic(
+                    required_stage2_recipe,
+                    assessed_heads,
+                )
+                result.append(
+                    _unselected_candidate_row(
+                        base,
+                        selection_status=diagnostic.status,
+                        recipe_compatibility=diagnostic,
+                    )
+                )
+                continue
+        if len(scoped_heads) > 1:
+            _raise_ambiguous_science_heads(series_id, scoped_heads)
         if scoped_heads:
             result.append(_candidate_row({**base, **scoped_heads[0]}))
             continue
@@ -700,6 +730,7 @@ def _candidate_row(head: dict[str, Any]) -> dict[str, Any]:
         "pipeline_run_id": head.get("pipeline_run_id"),
         "pipeline_status": head.get("pipeline_status"),
         "recipe_json": head.get("recipe_json"),
+        "_recipe_compatibility": head.get("_recipe_compatibility"),
     }
 
 
@@ -707,6 +738,7 @@ def _unselected_candidate_row(
     series: dict[str, Any],
     *,
     selection_status: str,
+    recipe_compatibility: Stage2RecipeCompatibility | None = None,
 ) -> dict[str, Any]:
     return {
         "series_id": series["series_id"],
@@ -722,7 +754,71 @@ def _unselected_candidate_row(
         "pipeline_status": None,
         "recipe_json": None,
         "_selection_status": selection_status,
+        "_recipe_compatibility": recipe_compatibility,
     }
+
+
+def _raise_ambiguous_science_heads(
+    series_id: int,
+    heads: list[dict[str, Any]],
+) -> None:
+    rendered = "; ".join(
+        f"{head['calibration_version_id']} (logical_name={head.get('alias_logical_name')!r})"
+        for head in sorted(
+            heads,
+            key=lambda item: (
+                int(item["calibration_version_id"]),
+                str(item.get("alias_logical_name") or ""),
+            ),
+        )
+    )
+    raise ValueError(
+        f"Series {series_id} has multiple current SCIENCE alias heads in scope: {rendered}. "
+        "Supply --science-calibration-version-id explicitly."
+    )
+
+
+def _recipe_selection_diagnostic(
+    required_stage2_recipe: str,
+    assessed_heads: list[tuple[dict[str, Any], Stage2RecipeCompatibility]],
+) -> Stage2RecipeCompatibility:
+    compatibilities = [compatibility for _, compatibility in assessed_heads]
+    if len(compatibilities) == 1:
+        return compatibilities[0]
+
+    statuses = {compatibility.status for compatibility in compatibilities}
+    if statuses == {MISSING_PROVENANCE}:
+        status = MISSING_PROVENANCE
+    elif statuses <= {MISSING_PROVENANCE, RECIPE_MISMATCH}:
+        status = RECIPE_MISMATCH
+    else:
+        raise ValueError(
+            "Unsupported Stage-2 recipe compatibility status while selecting SCIENCE heads: "
+            + ", ".join(sorted(statuses))
+        )
+
+    def _unique(values: list[str]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(values))
+
+    return Stage2RecipeCompatibility(
+        required_recipe=required_stage2_recipe,
+        status=status,
+        mismatch_reasons=_unique(
+            [
+                reason
+                for compatibility in compatibilities
+                for reason in compatibility.mismatch_reasons
+            ]
+        ),
+        compatibility_notes=_unique(
+            [
+                note
+                for compatibility in compatibilities
+                for note in compatibility.compatibility_notes
+            ]
+        ),
+        provenance_source=compatibilities[0].provenance_source,
+    )
 
 
 def _load_science_stats(session: Session, calibration_ids: list[int]) -> dict[int, dict[str, int]]:

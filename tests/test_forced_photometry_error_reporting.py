@@ -433,7 +433,7 @@ def test_done_with_warnings_remains_a_supported_series_status():
     assert _series_status_from_pipeline_status("DONE_WITH_WARNINGS") == "DONE_WITH_WARNINGS"
 
 
-def _run_mocked_archive(monkeypatch, pipeline_result):
+def _run_mocked_archive(monkeypatch, pipeline_result, *, make_light_curve_summary=False):
     detected = SimpleNamespace(path="fake-archive/frame.fits", profile_name="MASTER")
     monkeypatch.setattr(
         auto_process_module,
@@ -493,7 +493,7 @@ def _run_mocked_archive(monkeypatch, pipeline_result):
         catalog_name="fake-catalog",
         execute=True,
         series_ids=[12],
-        make_light_curve_summary=False,
+        make_light_curve_summary=make_light_curve_summary,
         out_root="",
         log_dir="",
     )
@@ -528,13 +528,13 @@ def test_process_archive_path_rolls_up_warning_pipeline_and_exposes_bounded_diag
 
     assert result.status == "DONE_WITH_WARNINGS"
     assert result.pipeline_results[0]["status"] == "DONE_WITH_WARNINGS"
-    assert result.pipeline_results[0]["science_status"] == "NO_LIGHT_CURVE_SUMMARY"
+    assert "science_status" not in result.pipeline_results[0]
     summary = result.pipeline_results[0]["quality_policy"]["pipeline_warning_summary"]
     assert summary["pipeline_run_status"] == "DONE_WITH_WARNINGS"
     assert summary["pipeline_status_rollup_applied"] is True
     assert len(summary["failure_samples"]) == 20
     assert summary["failure_samples_truncated"] == 4
-    assert len(result.warnings) == 2
+    assert len(result.warnings) == 1
     warning = next(item for item in result.warnings if "pipeline_status=" in item)
     assert "failed_frames=2" in warning
     assert "failed_measurements=5" in warning
@@ -543,6 +543,24 @@ def test_process_archive_path_rolls_up_warning_pipeline_and_exposes_bounded_diag
     assert "frame_id=3" not in warning
     assert "samples_truncated=4" in warning
     assert "fake-archive" not in warning
+    assert all("NO_LIGHT_CURVE_SUMMARY" not in item for item in result.warnings)
+
+
+def test_process_archive_path_keeps_missing_summary_diagnostic_when_enabled(monkeypatch):
+    pipeline_result = runner_module.PipelineRunResult(
+        run_uid="run-1",
+        pipeline_run_id=7,
+        status="DONE",
+        calibration_names={},
+    )
+
+    result = _run_mocked_archive(
+        monkeypatch,
+        pipeline_result,
+        make_light_curve_summary=True,
+    )
+
+    assert result.pipeline_results[0]["science_status"] == "NO_LIGHT_CURVE_SUMMARY"
     assert "series_id=12 science_status=NO_LIGHT_CURVE_SUMMARY" in result.warnings
 
 
