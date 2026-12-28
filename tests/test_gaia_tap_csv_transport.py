@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import gzip
+import io
 import json
 import re
 import struct
@@ -79,6 +81,131 @@ _VOTABLE_MAXREC = _VOTABLE_OK.replace(
 )
 
 
+def _make_votable_result(
+    rows,
+    *,
+    leading_status="OK",
+    trailing_status=None,
+    source_field_id="source_id",
+    source_field_name="source_id",
+):
+    status_before_table = (
+        f'<INFO name="QUERY_STATUS" value="{leading_status}"/>'
+        if leading_status is not None
+        else ""
+    )
+    status_after_table = (
+        f'<INFO name="QUERY_STATUS" value="{trailing_status}">late {trailing_status}</INFO>'
+        if trailing_status is not None
+        else ""
+    )
+    table_rows = "".join(
+        "<TR>"
+        + "".join(f"<TD>{value}</TD>" for value in row)
+        + "</TR>"
+        for row in rows
+    )
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<VOTABLE xmlns="http://www.ivoa.net/xml/VOTable/v1.3" version="1.3">
+  <RESOURCE type="results">
+    {status_before_table}
+    <TABLE>
+      <FIELD ID="{source_field_id}" name="{source_field_name}" datatype="long"/>
+      <FIELD ID="ra" name="ra" datatype="double"/>
+      <FIELD ID="dec" name="dec" datatype="double"/>
+      <FIELD ID="phot_g_mean_mag" name="phot_g_mean_mag" datatype="float"/>
+      <DATA><TABLEDATA>{table_rows}</TABLEDATA></DATA>
+    </TABLE>
+    {status_after_table}
+  </RESOURCE>
+</VOTABLE>""".encode("utf-8")
+
+
+class _AstroqueryResponse:
+    def __init__(self, body, *, status=200, headers=None):
+        self._body = body
+        self.status = status
+        self.reason = "OK" if status == 200 else "See Other"
+        self._headers = list((headers or {}).items())
+
+    def read(self, *_args, **_kwargs):
+        return self._body
+
+    def getheaders(self):
+        return self._headers
+
+    def getheader(self, name, default=None):
+        wanted = name.casefold()
+        return next(
+            (value for key, value in self._headers if key.casefold() == wanted),
+            default,
+        )
+
+
+class _AstroqueryTransport:
+    def __init__(self, bodies):
+        self.bodies = list(bodies)
+        self.requests = []
+        self.job_number = 0
+
+    def connection(self, host, port, timeout=None):
+        return _AstroqueryConnection(self, host, port, timeout)
+
+
+class _AstroqueryConnection:
+    def __init__(self, transport, host, port, timeout):
+        self.transport = transport
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.method = None
+        self.path = None
+
+    def request(self, method, path, body=None, headers=None):
+        self.method = method
+        self.path = path
+        self.transport.requests.append(
+            {"method": method, "path": path, "timeout": self.timeout}
+        )
+
+    def getresponse(self):
+        if self.method == "POST":
+            self.transport.job_number += 1
+            return _AstroqueryResponse(
+                b"",
+                status=303,
+                headers={
+                    "Location": (
+                        f"https://example.invalid/tap/async/job-{self.transport.job_number}"
+                    )
+                },
+            )
+        if self.path.endswith("/phase"):
+            return _AstroqueryResponse(b"COMPLETED")
+        if self.path.endswith("/results/result"):
+            if not self.transport.bodies:
+                raise AssertionError("unexpected extra result request")
+            return _AstroqueryResponse(
+                self.transport.bodies.pop(0),
+                headers={"Content-Type": "application/x-votable+xml"},
+            )
+        raise AssertionError((self.method, self.path))
+
+    def close(self):
+        return None
+
+
+def _real_astroquery_client(monkeypatch, transport, *, timeout_sec=5.0):
+    astroquery_tap = pytest.importorskip("astroquery.utils.tap.core")
+    monkeypatch.setattr(gq.http.client, "HTTPConnection", transport.connection)
+    monkeypatch.setattr(gq.http.client, "HTTPSConnection", transport.connection)
+    return gq._build_bounded_astroquery_client(
+        astroquery_tap.TapPlus,
+        url="https://example.invalid/tap",
+        timeout_sec=timeout_sec,
+    )
+
+
 def _fake_post(monkeypatch, response_or_responses, seen=None):
     responses = list(response_or_responses) if isinstance(response_or_responses, list) else [response_or_responses]
 
@@ -150,6 +277,205 @@ def test_votable_query_status_error_is_informative_without_body_or_secret(monkey
     assert "also-do-not-leak" not in message
     assert "full-body-marker" not in message
     assert "<VOTABLE" not in message
+
+
+@pytest.mark.parametrize("gzip_body", [False, True])
+def test_query_status_scans_complete_results_resource_after_long_table(gzip_body):
+    body = _make_votable_result(
+        [
+            (9007199254740993 + index, 12.0, -3.0, 18.0)
+            for index in range(2048)
+        ],
+        trailing_status="OVERFLOW",
+    )
+    encoded = gzip.compress(body) if gzip_body else body
+
+    if gzip_body:
+        with gzip.GzipFile(fileobj=io.BytesIO(encoded), mode="rb") as stream:
+            chunks = list(iter(lambda: stream.read(37), b""))
+    else:
+        chunks = (
+            body[offset : offset + 37] for offset in range(0, len(body), 37)
+        )
+
+    assert gq._scan_tap_query_status(chunks) == "OVERFLOW"
+    assert gq._extract_tap_query_status(encoded) == "OVERFLOW"
+
+
+def test_query_status_is_scoped_to_results_resource_and_preserves_missing_unknown():
+    body = _make_votable_result(
+        [(9007199254740993, 12.0, -3.0, 18.0)],
+        trailing_status="OVERFLOW",
+    ).replace(
+        b'<RESOURCE type="results">',
+        b'<RESOURCE type="metadata"><INFO name="QUERY_STATUS" value="ERROR"/></RESOURCE>'
+        b'<RESOURCE type="results">',
+        1,
+    )
+    assert gq._extract_tap_query_status(body) == "OVERFLOW"
+
+    missing = _make_votable_result(
+        [(9007199254740993, 12.0, -3.0, 18.0)],
+        leading_status=None,
+    )
+    assert gq._extract_tap_query_status(missing) is None
+
+    unsupported = _make_votable_result(
+        [(9007199254740993, 12.0, -3.0, 18.0)],
+        leading_status="PAUSED",
+    )
+    assert gq._extract_tap_query_status(unsupported) == "PAUSED"
+
+
+@pytest.mark.parametrize("gzip_body", [False, True])
+def test_real_astroquery_fetch_trailing_overflow_splits_and_discards_partial_rows(
+    monkeypatch, gzip_body
+):
+    bodies = [
+        _make_votable_result(
+            [(9007199254740993, 12.0, -3.0, 18.0)],
+            trailing_status="OVERFLOW",
+        ),
+        _make_votable_result([(2, 12.0, -3.0, 18.0)]),
+        _make_votable_result([(3, 12.0, -3.0, 18.0)]),
+    ]
+    if gzip_body:
+        bodies = [gzip.compress(body) for body in bodies]
+    transport = _AstroqueryTransport(bodies)
+    client = _real_astroquery_client(monkeypatch, transport)
+
+    catalog, diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(12.0, -3.0, 0.5)],
+            max_radius_deg=1.0,
+            maxrec=100,
+            providers=[_working_provider(client, "transport_stub")],
+            require_complete_coverage=True,
+        )
+    )
+
+    assert catalog.source_ids.tolist() == ["2", "3"]
+    assert diagnostics["coverage_complete"] is True
+    assert diagnostics["provider_attempts"] == 3
+    assert diagnostics["rows_received"] == 2
+    assert diagnostics["overflow_splits"] == 1
+    assert diagnostics["overflow_events"][0]["query_status"] == "OVERFLOW"
+    catalog.close()
+
+
+@pytest.mark.parametrize("gzip_body", [False, True])
+def test_real_astroquery_fetch_trailing_error_falls_back_without_partial_rows(
+    monkeypatch, gzip_body
+):
+    error_body = _make_votable_result(
+        [(9007199254740993, 12.0, -3.0, 18.0)],
+        trailing_status="ERROR",
+    )
+    success_body = _make_votable_result([(2, 12.0, -3.0, 18.0)])
+    if gzip_body:
+        error_body = gzip.compress(error_body)
+        success_body = gzip.compress(success_body)
+    transport = _AstroqueryTransport([error_body, success_body])
+    first = _real_astroquery_client(monkeypatch, transport)
+    second = _real_astroquery_client(monkeypatch, transport)
+
+    catalog, diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(12.0, -3.0, 0.5)],
+            max_radius_deg=1.0,
+            providers=[
+                _working_provider(first, "error_provider"),
+                _working_provider(second, "success_provider"),
+            ],
+            require_complete_coverage=True,
+        )
+    )
+
+    assert catalog.source_ids.tolist() == ["2"]
+    assert diagnostics["coverage_complete"] is True
+    assert diagnostics["provider_attempts"] == 2
+    assert diagnostics["overflow_splits"] == 0
+    assert diagnostics["provider_failures"][0]["provider"] == "error_provider"
+    assert "9007199254740993" not in json.dumps(diagnostics)
+    catalog.close()
+
+
+def test_real_astroquery_factory_uses_names_over_ids_for_bounded_and_unbounded_timeout(
+    monkeypatch,
+):
+    body = _make_votable_result(
+        [(9007199254740993, 12.0, -3.0, 18.0)],
+        source_field_id="datalinkID",
+        source_field_name="source_id",
+    )
+    transport = _AstroqueryTransport([body, body])
+    bounded = _real_astroquery_client(monkeypatch, transport, timeout_sec=5.0)
+    unbounded = _real_astroquery_client(monkeypatch, transport, timeout_sec=None)
+
+    for client in (bounded, unbounded):
+        assert client.use_names_over_ids is True
+        job = client.launch_job_async(
+            "SELECT source_id, ra, dec, phot_g_mean_mag FROM gaiadr3.gaia_source",
+            maxrec=10,
+            dump_to_file=False,
+            output_format="votable",
+        )
+        table = job.get_results()
+        assert table.colnames == ["source_id", "ra", "dec", "phot_g_mean_mag"]
+        assert int(table["source_id"][0]) == 9_007_199_254_740_993
+        assert str(int(table["source_id"][0])) == "9007199254740993"
+    assert [request["timeout"] for request in transport.requests] == [
+        5.0,
+        5.0,
+        5.0,
+        None,
+        None,
+        None,
+    ]
+
+
+def test_real_astroquery_fetch_uses_column_merge_and_preserves_row_parity(monkeypatch):
+    body = _make_votable_result(
+        [
+            (10, 360.0, 1.0, 15.0),
+            (10, -0.0, 1.0, 17.0),
+            (2, 4.0, 0.0, 15.0),
+            (2, 3.0, 0.0, 16.0),
+            (9007199254740993, -1.0, -1.0, 18.0),
+        ]
+    )
+    transport = _AstroqueryTransport([body])
+    client = _real_astroquery_client(monkeypatch, transport)
+    merge_calls = {"table": 0, "rows": 0}
+    original_table_merge = gq._merge_working_catalog_table_rows
+    original_row_merge = gq._merge_working_catalog_rows
+
+    def spy_table_merge(*args, **kwargs):
+        merge_calls["table"] += 1
+        return original_table_merge(*args, **kwargs)
+
+    def spy_row_merge(*args, **kwargs):
+        merge_calls["rows"] += 1
+        return original_row_merge(*args, **kwargs)
+
+    monkeypatch.setattr(gq, "_merge_working_catalog_table_rows", spy_table_merge)
+    monkeypatch.setattr(gq, "_merge_working_catalog_rows", spy_row_merge)
+    catalog, diagnostics = asyncio.run(
+        gq.fetch_gaia_working_catalog(
+            [(12.0, -3.0, 0.5)],
+            max_radius_deg=1.0,
+            providers=[_working_provider(client)],
+            require_complete_coverage=True,
+        )
+    )
+
+    assert catalog.source_ids.tolist() == ["2", "10", "9007199254740993"]
+    np.testing.assert_allclose(catalog.ra_deg, [3.0, 0.0, 359.0])
+    np.testing.assert_allclose(catalog.dec_deg, [0.0, 1.0, -1.0])
+    np.testing.assert_allclose(catalog.g_mag, [16.0, 15.0, 18.0])
+    assert diagnostics["rows_received"] == 5
+    assert merge_calls == {"table": 1, "rows": 0}
+    catalog.close()
 
 
 def test_votable_overflow_is_incomplete_and_provider_falls_back(monkeypatch):
@@ -355,10 +681,17 @@ def test_working_provider_chain_uses_astroquery_tap_with_esac_first(monkeypatch)
             self.connection_handler = kwargs["connhandler"]
 
     class _FakeTapPlus:
-        def __init__(self, *, url, connhandler):
-            constructed.append({"url": url, "connhandler": connhandler})
+        def __init__(self, *, url, connhandler, use_names_over_ids):
+            constructed.append(
+                {
+                    "url": url,
+                    "connhandler": connhandler,
+                    "use_names_over_ids": use_names_over_ids,
+                }
+            )
             self.url = url
             self.connhandler = connhandler
+            self.use_names_over_ids = use_names_over_ids
 
     astroquery_module = ModuleType("astroquery")
     astroquery_module.__path__ = []
@@ -399,6 +732,7 @@ def test_working_provider_chain_uses_astroquery_tap_with_esac_first(monkeypatch)
     assert [provider.client.url for provider in providers] == [
         item["url"] for item in constructed
     ]
+    assert [item["use_names_over_ids"] for item in constructed] == [True, True, True]
     handlers = [
         item["connhandler"]._connection_handler.connection_handler
         for item in constructed
@@ -850,6 +1184,72 @@ def test_tap_result_capture_preserves_query_status_from_same_response():
     assert connection_handler.response.read_calls == 2
     assert first_diagnostics["coverage_complete"] is True
     assert second_diagnostics["coverage_complete"] is True
+
+
+@pytest.mark.parametrize("trailing_status", ["OVERFLOW", "ERROR"])
+def test_tap_result_capture_scans_query_status_across_read_fragments(trailing_status):
+    class _ChunkedResponse:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+
+        def read(self, *_args, **_kwargs):
+            return self.chunks.pop(0) if self.chunks else b""
+
+    class _Owner:
+        _grandgousier_query_status = None
+
+    body = _make_votable_result(
+        [(9007199254740993, 12.0, -3.0, 18.0)],
+        trailing_status=trailing_status,
+    )
+    marker = f'value="{trailing_status}"'.encode("ascii")
+    split = body.rfind(marker) + len(marker) - 2
+    response = _ChunkedResponse([body[:split], body[split:]])
+    owner = _Owner()
+    adapter = gq._TapResultResponseAdapter(response, owner)
+
+    assert adapter.read(4096) == body[:split]
+    assert owner._grandgousier_query_status == "OK"
+    assert adapter.read(4096) == body[split:]
+    assert owner._grandgousier_query_status == trailing_status
+
+    next_response = _ChunkedResponse(
+        [_make_votable_result([(2, 12.0, -3.0, 18.0)])]
+    )
+    next_adapter = gq._TapResultResponseAdapter(next_response, owner)
+    next_adapter.read(4096)
+    assert owner._grandgousier_query_status == "OK"
+
+
+def test_tap_result_capture_scans_gzip_query_status_across_read_fragments():
+    class _ChunkedResponse:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+
+        def read(self, *_args, **_kwargs):
+            return self.chunks.pop(0) if self.chunks else b""
+
+    class _Owner:
+        _grandgousier_query_status = None
+
+    compressed = gzip.compress(
+        _make_votable_result(
+            [(9007199254740993, 12.0, -3.0, 18.0)],
+            trailing_status="OVERFLOW",
+        )
+    )
+    response = _ChunkedResponse([compressed[:1], compressed[1:12], compressed[12:]])
+    owner = _Owner()
+    adapter = gq._TapResultResponseAdapter(response, owner)
+
+    returned = [
+        adapter.read(1),
+        adapter.read(11),
+        adapter.read(len(compressed)),
+    ]
+
+    assert b"".join(returned) == compressed
+    assert owner._grandgousier_query_status == "OVERFLOW"
 
 
 @pytest.mark.parametrize("query_status", [None, "ERROR"])

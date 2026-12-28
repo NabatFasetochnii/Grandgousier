@@ -12,6 +12,7 @@ import re
 import time
 import warnings
 import xml.etree.ElementTree as ET
+import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -949,41 +950,167 @@ def _tap_response_text(response: Any) -> str:
         raise RuntimeError("TAP async phase response was not valid text") from None
 
 
-_TAP_INFO_TAG_RE = re.compile(
-    rb"<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?INFO\b[^>]{0,8192}>",
-    flags=re.IGNORECASE,
-)
+@dataclass
+class _TapStatusResource:
+    resource_type: str | None
+    statuses: list[str] = field(default_factory=list)
+    has_table: bool = False
+    element: Any = None
 
 
-def _tap_info_attribute(tag: bytes, name: bytes) -> str | None:
-    match = re.search(
-        rb"\b" + name + rb"\s*=\s*(['\"])(.*?)\1",
-        tag,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if match is None:
-        return None
-    try:
-        return match.group(2).decode("ascii", errors="strict").strip().upper()
-    except UnicodeDecodeError:
-        return None
-
-
-def _scan_tap_query_status(chunks: Iterable[bytes]) -> str | None:
-    carry = b""
-    for chunk in chunks:
-        if not chunk:
-            continue
-        data = carry + chunk
-        for match in _TAP_INFO_TAG_RE.finditer(data):
-            if _tap_info_attribute(match.group(0), b"name") == "QUERY_STATUS":
-                return _tap_info_attribute(match.group(0), b"value")
-        carry = data[-8192:]
+def _tap_attribute(attributes: Mapping[str, Any], name: str) -> str | None:
+    wanted = name.upper()
+    for key, value in attributes.items():
+        if _xml_local_name(str(key)) == wanted:
+            return None if value is None else str(value)
     return None
 
 
+class _TapQueryStatusTarget:
+    """Streaming XML target that retains only result-resource status metadata."""
+
+    def __init__(self) -> None:
+        self._resources: list[_TapStatusResource] = []
+        self._resource_stack: list[_TapStatusResource] = []
+
+    def start(self, tag: str, attributes: Mapping[str, str]) -> None:
+        local_name = _xml_local_name(tag)
+        if local_name == "RESOURCE":
+            resource_type = _tap_attribute(attributes, "type")
+            self._resource_stack.append(
+                _TapStatusResource(
+                    resource_type=resource_type.strip().upper() if resource_type else None
+                )
+            )
+            return
+        if not self._resource_stack:
+            return
+        if local_name == "TABLE":
+            self._resource_stack[-1].has_table = True
+        elif local_name == "INFO":
+            name = _tap_attribute(attributes, "name")
+            if name and name.strip().casefold() == "query_status":
+                value = _tap_attribute(attributes, "value")
+                self._resource_stack[-1].statuses.append(
+                    value.strip().upper() if value is not None else ""
+                )
+
+    def end(self, tag: str) -> None:
+        if _xml_local_name(tag) != "RESOURCE":
+            return
+        resource = self._resource_stack.pop()
+        self._resources.append(resource)
+
+    def data(self, _data: str) -> None:
+        return
+
+    def close(self) -> tuple[_TapStatusResource, ...]:
+        return tuple(self._resources)
+
+
+    def resources(self) -> tuple[_TapStatusResource, ...]:
+        return tuple(self._resources) + tuple(self._resource_stack)
+
+
+def _tap_matching_status_resources(
+    resources: Iterable[_TapStatusResource],
+) -> list[_TapStatusResource]:
+    resources = list(resources)
+    typed_results = [
+        resource for resource in resources if resource.resource_type == "RESULTS"
+    ]
+    if typed_results:
+        return typed_results
+    untyped_resources = [
+        resource for resource in resources if resource.resource_type is None
+    ]
+    with_tables = [resource for resource in untyped_resources if resource.has_table]
+    return with_tables or untyped_resources
+
+
+def _resolve_tap_query_status(statuses: Iterable[str]) -> str | None:
+    normalized = [str(status).strip().upper() for status in statuses]
+    if not normalized:
+        return None
+    if "ERROR" in normalized:
+        return "ERROR"
+    overflow = next(
+        (
+            status
+            for status in normalized
+            if status in {
+                "OVERFLOW",
+                "MAXREC",
+                "MAXREC_REACHED",
+                "MAXREC EXCEEDED",
+                "MAXREC_EXCEEDED",
+            }
+        ),
+        None,
+    )
+    if overflow is not None:
+        return overflow
+    return next((status for status in normalized if status != "OK"), "OK")
+
+
+def _tap_query_status_from_resources(
+    resources: Iterable[_TapStatusResource],
+) -> str | None:
+    statuses = [
+        status
+        for resource in _tap_matching_status_resources(resources)
+        for status in resource.statuses
+    ]
+    return _resolve_tap_query_status(statuses)
+
+
+class _TapQueryStatusScanner:
+    def __init__(self) -> None:
+        self._target = _TapQueryStatusTarget()
+        self._parser = ET.XMLParser(target=self._target)
+        self._failed = False
+        self._closed = False
+
+    def _status(self) -> str | None:
+        return _tap_query_status_from_resources(self._target.resources())
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
+
+    def feed(self, chunk: bytes) -> str | None:
+        if self._failed or self._closed:
+            return None
+        try:
+            self._parser.feed(chunk)
+        except (ET.ParseError, TypeError, ValueError):
+            self._failed = True
+            return None
+        return self._status()
+
+    def close(self) -> str | None:
+        if self._failed:
+            return None
+        if not self._closed:
+            try:
+                self._parser.close()
+            except (ET.ParseError, TypeError, ValueError):
+                self._failed = True
+                return None
+            self._closed = True
+        return self._status()
+
+
+def _scan_tap_query_status(chunks: Iterable[bytes]) -> str | None:
+    scanner = _TapQueryStatusScanner()
+    for chunk in chunks:
+        if chunk:
+            scanner.feed(chunk)
+    return scanner.close()
+
+
 def _extract_tap_query_status(body: bytes) -> str | None:
-    """Read only QUERY_STATUS from the same bounded result body."""
+    """Read QUERY_STATUS from the complete bounded result resource."""
 
     if body[:2] == b"\x1f\x8b":
         try:
@@ -1009,15 +1136,122 @@ class _TapResultResponseAdapter:
     def __init__(self, response: Any, status_owner: Any):
         self._response = response
         self._status_owner = status_owner
+        self._status_scanner = _TapQueryStatusScanner()
+        self._compression: str | None = None
+        self._gzip_prefix = bytearray()
+        self._gzip_decompressor: Any = None
+        self._gzip_member_complete = False
+        self._gzip_full_body = False
+        self._gzip_invalid = False
+
+    def _publish_status(self, status: str | None) -> None:
+        if status is not None:
+            setattr(self._status_owner, "_grandgousier_query_status", status)
+
+    def _feed_xml(self, chunk: bytes) -> None:
+        status = self._status_scanner.feed(chunk)
+        if self._status_scanner.failed:
+            setattr(self._status_owner, "_grandgousier_query_status", None)
+        else:
+            self._publish_status(status)
+
+    def _feed_gzip(self, chunk: bytes) -> None:
+        pending = chunk
+        while pending and not self._gzip_invalid:
+            if self._gzip_decompressor is None:
+                self._gzip_decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                decompressed = self._gzip_decompressor.decompress(
+                    pending, max_length=64 * 1024
+                )
+            except zlib.error:
+                self._gzip_invalid = True
+                setattr(self._status_owner, "_grandgousier_query_status", None)
+                return
+            if decompressed:
+                self._feed_xml(decompressed)
+            if self._gzip_decompressor.unconsumed_tail:
+                pending = self._gzip_decompressor.unconsumed_tail
+            elif self._gzip_decompressor.eof:
+                pending = self._gzip_decompressor.unused_data
+                self._gzip_member_complete = True
+                self._gzip_decompressor = None
+            else:
+                pending = b""
+
+    def _finish(self) -> None:
+        if self._compression is None:
+            if self._gzip_prefix:
+                self._compression = "plain"
+                self._feed_xml(bytes(self._gzip_prefix))
+                self._gzip_prefix.clear()
+        if self._compression == "gzip":
+            if self._gzip_full_body:
+                return
+            if self._gzip_decompressor is not None and not self._gzip_invalid:
+                try:
+                    decompressed = self._gzip_decompressor.flush()
+                except zlib.error:
+                    self._gzip_invalid = True
+                    decompressed = b""
+                if decompressed:
+                    self._feed_xml(decompressed)
+                if self._gzip_decompressor.eof:
+                    self._gzip_member_complete = True
+                else:
+                    self._gzip_invalid = True
+            if self._gzip_invalid or not self._gzip_member_complete:
+                setattr(self._status_owner, "_grandgousier_query_status", None)
+                return
+        status = self._status_scanner.close()
+        if self._status_scanner.failed:
+            setattr(self._status_owner, "_grandgousier_query_status", None)
+        else:
+            self._publish_status(status)
+
+    def _feed_body(self, body: bytes, *, full_read: bool) -> None:
+        if self._compression == "plain":
+            self._feed_xml(body)
+            return
+        if self._compression == "gzip":
+            if not self._gzip_full_body:
+                self._feed_gzip(body)
+            return
+        if full_read and body.startswith(b"\x1f\x8b"):
+            self._compression = "gzip"
+            self._gzip_full_body = True
+            self._publish_status(_extract_tap_query_status(body))
+            return
+
+        needed = 2 - len(self._gzip_prefix)
+        if needed > 0:
+            take = min(needed, len(body))
+            self._gzip_prefix.extend(body[:take])
+            body = body[take:]
+        if len(self._gzip_prefix) < 2:
+            return
+        prefix = bytes(self._gzip_prefix)
+        self._gzip_prefix.clear()
+        if prefix == b"\x1f\x8b":
+            self._compression = "gzip"
+            self._feed_gzip(prefix + body)
+        else:
+            self._compression = "plain"
+            self._feed_xml(prefix + body)
 
     def read(self, *args, **kwargs):
         body = self._response.read(*args, **kwargs)
         if isinstance(body, str):
             body = body.encode(getattr(self._response, "encoding", None) or "utf-8")
         if isinstance(body, bytes):
-            status = _extract_tap_query_status(body)
-            if status is not None:
-                setattr(self._status_owner, "_grandgousier_query_status", status)
+            requested_size = args[0] if args else kwargs.get("size")
+            full_read = requested_size is None or (
+                isinstance(requested_size, int) and requested_size < 0
+            )
+            if body:
+                self._feed_body(body, full_read=full_read)
+            else:
+                self._finish()
         return body
 
     def __getattr__(self, name: str) -> Any:
@@ -1229,6 +1463,55 @@ def _xml_local_name(tag: str) -> str:
     return tag.rsplit("}", maxsplit=1)[-1].rsplit(":", maxsplit=1)[-1].upper()
 
 
+def _iter_tap_resource_nodes(resource: ET.Element) -> Iterable[ET.Element]:
+    for child in resource:
+        if _xml_local_name(child.tag) == "RESOURCE":
+            continue
+        yield child
+        yield from _iter_tap_resource_nodes(child)
+
+
+def _tap_votable_status_resources(root: ET.Element) -> list[_TapStatusResource]:
+    resources: list[_TapStatusResource] = []
+    for element in root.iter():
+        if _xml_local_name(element.tag) != "RESOURCE":
+            continue
+        resource_type = _tap_attribute(element.attrib, "type")
+        resource = _TapStatusResource(
+            resource_type=resource_type.strip().upper() if resource_type else None,
+            element=element,
+        )
+        for node in _iter_tap_resource_nodes(element):
+            local_name = _xml_local_name(node.tag)
+            if local_name == "TABLE":
+                resource.has_table = True
+            elif local_name == "INFO":
+                name = _tap_attribute(node.attrib, "name")
+                if name and name.strip().casefold() == "query_status":
+                    value = _tap_attribute(node.attrib, "value")
+                    resource.statuses.append(
+                        value.strip().upper() if value is not None else ""
+                    )
+        resources.append(resource)
+    return resources
+
+
+def _tap_votable_status_infos(
+    resources: Iterable[_TapStatusResource],
+) -> list[tuple[ET.Element, str]]:
+    infos: list[tuple[ET.Element, str]] = []
+    for resource in _tap_matching_status_resources(resources):
+        for node in _iter_tap_resource_nodes(resource.element):
+            if _xml_local_name(node.tag) != "INFO":
+                continue
+            name = _tap_attribute(node.attrib, "name")
+            if not name or name.strip().casefold() != "query_status":
+                continue
+            value = _tap_attribute(node.attrib, "value")
+            infos.append((node, value.strip().upper() if value is not None else ""))
+    return infos
+
+
 def _parse_tap_votable(body: bytes) -> _TapResponse:
     try:
         root = ET.fromstring(body)
@@ -1237,32 +1520,21 @@ def _parse_tap_votable(body: bytes) -> _TapResponse:
     if _xml_local_name(root.tag) != "VOTABLE":
         raise RuntimeError("TAP XML response is not a VOTable")
 
-    status_infos = [
-        node
-        for node in root.iter()
-        if _xml_local_name(node.tag) == "INFO"
-        and (node.attrib.get("name") or "").strip().casefold() == "query_status"
-    ]
+    status_resources = _tap_votable_status_resources(root)
+    status_infos = _tap_votable_status_infos(status_resources)
     if not status_infos:
         raise RuntimeError("TAP VOTable is missing QUERY_STATUS")
-    statuses = [(node.attrib.get("value") or "").strip().upper() for node in status_infos]
-    if any(status == "ERROR" for status in statuses):
-        info = next(node for node, status in zip(status_infos, statuses) if status == "ERROR")
+    statuses = [status for _node, status in status_infos]
+    status = _resolve_tap_query_status(statuses)
+    if status == "ERROR":
+        info = next(node for node, item in status_infos if item == "ERROR")
         detail = _sanitize_diagnostic_text(" ".join("".join(info.itertext()).split()))
         if not detail:
             detail = "service did not provide an error detail"
         raise _TapQueryStatusError(f"TAP VOTable QUERY_STATUS=ERROR: {detail}")
-    overflow_status = next(
-        (
-            status
-            for status in statuses
-            if status in {"OVERFLOW", "MAXREC", "MAXREC_REACHED", "MAXREC EXCEEDED"}
-        ),
-        None,
-    )
-    if overflow_status is not None:
-        return _TapResponse(rows=[], format="votable", complete=False, query_status=overflow_status)
-    if any(status != "OK" for status in statuses):
+    if _is_tap_overflow_status(status):
+        return _TapResponse(rows=[], format="votable", complete=False, query_status=status)
+    if status != "OK":
         raise RuntimeError("TAP VOTable has an unsupported QUERY_STATUS")
 
     return _TapResponse(
@@ -1509,13 +1781,23 @@ async def fetch_gaia_working_catalog(
                 diagnostics=diagnostics,
                 require_complete_coverage=require_complete_coverage,
             )
+            table_columns = _working_catalog_table_columns(result)
+            if table_columns is not None:
+                try:
+                    diagnostics["rows_received"] += len(result)
+                    _merge_working_catalog_table_rows(rows_by_id, table_columns)
+                finally:
+                    _release_working_catalog_result(result)
+                continue
             if isinstance(result, list):
                 try:
                     diagnostics["rows_received"] += len(result)
                     _merge_working_catalog_rows(rows_by_id, result)
                 finally:
-                    result.clear()
+                    _release_working_catalog_result(result)
                 continue
+            if not isinstance(result, str) or result not in {"overflow", "statement_timeout"}:
+                raise TypeError("Gaia TAP provider returned an unsupported result representation")
             if depth >= max_subdivision_depth:
                 diagnostics["split_limit_reached"] = "max_subdivision_depth"
                 raise RuntimeError("Gaia TAP part still exceeds limits at maximum split depth")
@@ -1546,7 +1828,7 @@ def _build_bounded_astroquery_client(
     TapPlus: Any, *, url: str, timeout_sec: float | None
 ) -> Any:
     if timeout_sec is None:
-        return TapPlus(url=url)
+        return TapPlus(url=url, use_names_over_ids=True)
     try:
         timeout = float(timeout_sec)
     except (TypeError, ValueError):
@@ -1591,6 +1873,7 @@ def _build_bounded_astroquery_client(
     client = TapPlus(
         url=url,
         connhandler=result_capture,
+        use_names_over_ids=True,
     )
     setattr(client, "_grandgousier_result_capture", result_capture)
     setattr(client, "_grandgousier_timeout_handler", connection_handler)
@@ -1772,6 +2055,17 @@ def _working_catalog_table_columns(rows: Any) -> tuple[Any, ...] | None:
     except (IndexError, KeyError, TypeError, ValueError):
         return None
     return columns
+
+
+def _release_working_catalog_result(result: Any) -> None:
+    clear = getattr(result, "clear", None)
+    if callable(clear):
+        clear()
+        return
+    columns = getattr(result, "columns", None)
+    clear_columns = getattr(columns, "clear", None)
+    if callable(clear_columns):
+        clear_columns()
 
 
 def _normalise_working_catalog_source_id(source_id_value: Any) -> str:
@@ -2131,7 +2425,7 @@ async def _query_gaia_working_catalog_part(
     maxrec: int,
     diagnostics: dict[str, Any],
     require_complete_coverage: bool,
-) -> list[Any] | Literal["overflow", "statement_timeout"]:
+) -> Any | Literal["overflow", "statement_timeout"]:
     diagnostics["physical_parts"] += 1
     part_number = diagnostics["physical_parts"]
 
@@ -2157,6 +2451,7 @@ async def _query_gaia_working_catalog_part(
             continue
         diagnostics["provider_attempts"] += 1
         rows = None
+        results = None
         try:
             result_capture = getattr(client, "_grandgousier_result_capture", None)
             if result_capture is not None:
@@ -2214,17 +2509,27 @@ async def _query_gaia_working_catalog_part(
                     query_status=response.query_status,
                 )
 
-            rows = []
-            for row in results:
-                rows.append(row)
+            table_columns = _working_catalog_table_columns(results)
+            if table_columns is not None:
+                result_length = len(results)
+                if result_length >= maxrec and status != "OK":
+                    return overflow(provider_name, "MAXREC_REACHED")
+                if result_length > maxrec:
+                    raise _TapIncompleteResponseError(
+                        "Gaia TAP response exceeded MAXREC despite reporting success"
+                    )
+            else:
+                rows = []
+                for row in results:
+                    rows.append(row)
+                    if len(rows) > maxrec:
+                        break
+                if len(rows) >= maxrec and status != "OK":
+                    return overflow(provider_name, "MAXREC_REACHED")
                 if len(rows) > maxrec:
-                    break
-            if len(rows) >= maxrec and status != "OK":
-                return overflow(provider_name, "MAXREC_REACHED")
-            if len(rows) > maxrec:
-                raise _TapIncompleteResponseError(
-                    "Gaia TAP response exceeded MAXREC despite reporting success"
-                )
+                    raise _TapIncompleteResponseError(
+                        "Gaia TAP response exceeded MAXREC despite reporting success"
+                    )
             if status != "OK":
                 if require_complete_coverage:
                     raise _TapIncompleteResponseError(
@@ -2238,10 +2543,12 @@ async def _query_gaia_working_catalog_part(
                     )
                 diagnostics["coverage_complete"] = False
             _append_once(diagnostics["providers_used"], provider_name)
-            return rows
+            return results if table_columns is not None else rows
         except Exception as exc:  # noqa: BLE001 - providers are isolated and failures are sanitized.
             if rows is not None:
                 rows.clear()
+            if results is not None:
+                _release_working_catalog_result(results)
             if isinstance(exc, TapJobError) and exc.category == "statement_timeout":
                 _record_provider_failure(diagnostics, provider_name, exc)
                 return "statement_timeout"
