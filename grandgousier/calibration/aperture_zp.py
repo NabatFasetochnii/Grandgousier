@@ -85,6 +85,17 @@ class _CompactApertureZpMeasurement:
     flags: dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class _CompactApertureZpPlan:
+    base_calibration_version_id: int
+    calibration_iteration_id: int
+    aperture_terms: Mapping[int, CalibrationFrameTerm]
+
+
+def _add_timing(result: ApertureZpCalibrationResult, key: str, elapsed: float) -> None:
+    result.timings_sec[key] = result.timings_sec.get(key, 0.0) + float(elapsed)
+
+
 def _fuse_compact_aperture_correction_rows(
     base_rows: list[Mapping[str, Any]],
     *,
@@ -143,20 +154,15 @@ def _fuse_compact_aperture_correction_rows(
     return rows
 
 
-def _load_compact_normalized_aperture_correction_source(
+def _prepare_compact_normalized_aperture_zp_plan(
     session: Session,
     *,
     source_cv: CalibrationVersion,
-    frame_ids: list[int] | None,
+    frame_ids: list[int],
     instrument_unit_id: int | None,
     result: ApertureZpCalibrationResult,
-    prepare_analysis_snapshot_seed: bool = False,
-) -> list[_CompactApertureZpMeasurement] | None:
-    """Compact PostgreSQL reader for normalized APERTURE_CORRECTION input.
-
-    Unsupported chains return ``None`` so the authoritative calibration-view path
-    remains the fallback.
-    """
+) -> _CompactApertureZpPlan | None:
+    """Resolve and load the bounded normalized APERTURE_CORRECTION scope once."""
 
     bind = session.get_bind()
     if bind is None or str(bind.dialect.name).lower() != "postgresql":
@@ -190,19 +196,61 @@ def _load_compact_normalized_aperture_correction_source(
     aperture_iteration = _latest_iteration(session, int(aperture_cv.calibration_version_id))
     if aperture_iteration is None:
         return None
-    result.timings_sec["compact_plan"] = perf_counter() - phase_started
+    _add_timing(result, "compact_plan", perf_counter() - phase_started)
 
     phase_started = perf_counter()
-    aperture_terms = {
-        int(term.frame_id): term
-        for term in session.scalars(
-            select(CalibrationFrameTerm).where(
-                CalibrationFrameTerm.calibration_iteration_id
-                == int(aperture_iteration.calibration_iteration_id)
+    selected_frame_ids = sorted({int(value) for value in frame_ids})
+    if not selected_frame_ids:
+        aperture_terms: dict[int, CalibrationFrameTerm] = {}
+    else:
+        term_stmt = select(CalibrationFrameTerm).where(
+            CalibrationFrameTerm.calibration_iteration_id
+            == int(aperture_iteration.calibration_iteration_id),
+            CalibrationFrameTerm.frame_id.in_(selected_frame_ids),
+        )
+        if instrument_unit_id is not None:
+            term_stmt = term_stmt.join(Frame, Frame.frame_id == CalibrationFrameTerm.frame_id).where(
+                Frame.instrument_unit_id == int(instrument_unit_id)
             )
-        ).all()
-    }
-    result.timings_sec["compact_term_load"] = perf_counter() - phase_started
+        aperture_terms = {
+            int(term.frame_id): term
+            for term in session.scalars(term_stmt).all()
+        }
+    _add_timing(result, "compact_term_load", perf_counter() - phase_started)
+    return _CompactApertureZpPlan(
+        base_calibration_version_id=int(base_cv.calibration_version_id),
+        calibration_iteration_id=int(aperture_iteration.calibration_iteration_id),
+        aperture_terms=aperture_terms,
+    )
+
+
+def _load_compact_normalized_aperture_correction_source(
+    session: Session,
+    *,
+    source_cv: CalibrationVersion,
+    frame_ids: list[int] | None,
+    instrument_unit_id: int | None,
+    result: ApertureZpCalibrationResult,
+    compact_plan: _CompactApertureZpPlan | None = None,
+    prepare_analysis_snapshot_seed: bool = False,
+) -> list[_CompactApertureZpMeasurement] | None:
+    """Compact PostgreSQL reader for one bounded normalized input frame.
+
+    Unsupported chains return ``None`` so the authoritative calibration-view path
+    remains the fallback.  The public caller supplies a call-scoped plan so chain,
+    iteration, and frame-term loading are not repeated for every frame.
+    """
+
+    if compact_plan is None:
+        compact_plan = _prepare_compact_normalized_aperture_zp_plan(
+            session,
+            source_cv=source_cv,
+            frame_ids=list(frame_ids or []),
+            instrument_unit_id=instrument_unit_id,
+            result=result,
+        )
+        if compact_plan is None:
+            return None
 
     phase_started = perf_counter()
     if prepare_analysis_snapshot_seed:
@@ -259,7 +307,7 @@ def _load_compact_normalized_aperture_correction_source(
             ),
         ]
     stmt = select(*columns).where(
-        Measurement.calibration_version_id == int(base_cv.calibration_version_id)
+        Measurement.calibration_version_id == int(compact_plan.base_calibration_version_id)
     )
     normalized_frame_ids = sorted({int(value) for value in (frame_ids or [])})
     if normalized_frame_ids:
@@ -271,7 +319,7 @@ def _load_compact_normalized_aperture_correction_source(
     raw_rows = session.execute(
         stmt.order_by(Measurement.frame_id, Measurement.object_id)
     ).mappings().all()
-    result.timings_sec["compact_base_query"] = perf_counter() - phase_started
+    _add_timing(result, "compact_base_query", perf_counter() - phase_started)
     if prepare_analysis_snapshot_seed:
         seed_started = perf_counter()
         seed_rows = tuple(
@@ -283,14 +331,18 @@ def _load_compact_normalized_aperture_correction_source(
         result._analysis_snapshot_base_rows = seed_rows
         result.analysis_snapshot_seed_prepared = True
         result.analysis_snapshot_seed_rows = len(seed_rows)
-        result.timings_sec["compact_analysis_seed_prepare"] = perf_counter() - seed_started
+        _add_timing(
+            result,
+            "compact_analysis_seed_prepare",
+            perf_counter() - seed_started,
+        )
 
     phase_started = perf_counter()
     rows = _fuse_compact_aperture_correction_rows(
         raw_rows,
-        aperture_terms=aperture_terms,
+        aperture_terms=compact_plan.aperture_terms,
     )
-    result.timings_sec["compact_fused_reconstruction"] = perf_counter() - phase_started
+    _add_timing(result, "compact_fused_reconstruction", perf_counter() - phase_started)
     return rows
 
 
@@ -389,6 +441,17 @@ def aperture_zp_calibrate(
     result.timings_sec["load_source_frame_scope"] = perf_counter() - load_started
 
     compact_reader_supported = bool(not materialize_measurements)
+    compact_plan: _CompactApertureZpPlan | None = None
+    if compact_reader_supported and source_frame_ids:
+        compact_plan = _prepare_compact_normalized_aperture_zp_plan(
+            session,
+            source_cv=source_cv,
+            frame_ids=[int(value) for value in source_frame_ids],
+            instrument_unit_id=instrument_unit_id,
+            result=result,
+        )
+        if compact_plan is None:
+            compact_reader_supported = False
     compact_reader_used = False
     analysis_seed_rows: list[dict[str, Any]] = []
     downstream_seed_rows: list[dict[str, Any]] = []
@@ -397,7 +460,8 @@ def aperture_zp_calibrate(
     result_frames_with_zp: list[float] = []
     frame_stats: dict[int, ApertureZpFrameStat] = {}
     all_frame_stats: dict[int, ApertureZpFrameStat] = {}
-    candidate_started = perf_counter()
+    source_measurements_elapsed = result.timings_sec.get("load_source_frame_scope", 0.0)
+    candidate_elapsed = 0.0
     fit_elapsed = 0.0
 
     output_buffer: list[dict[str, Any]] = []
@@ -416,16 +480,19 @@ def aperture_zp_calibrate(
 
     output_elapsed = 0.0
     for frame_id in source_frame_ids:
-        if compact_reader_supported:
+        source_rows_started = perf_counter()
+        if compact_plan is not None:
             compact_rows = _load_compact_normalized_aperture_correction_source(
                 session,
                 source_cv=source_cv,
                 frame_ids=[int(frame_id)],
                 instrument_unit_id=instrument_unit_id,
                 result=result,
+                compact_plan=compact_plan,
                 prepare_analysis_snapshot_seed=prepare_analysis_snapshot_seed,
             )
             if compact_rows is None:
+                compact_plan = None
                 compact_reader_supported = False
             else:
                 source_measurements = compact_rows
@@ -443,9 +510,12 @@ def aperture_zp_calibrate(
                 prefer_science=False,
             )
             source_measurements = list(view.rows)
+        source_measurements_elapsed += perf_counter() - source_rows_started
 
+        candidate_phase_started = perf_counter()
         frame = session.get(Frame, int(frame_id))
         if frame is None:
+            candidate_elapsed += perf_counter() - candidate_phase_started
             continue
         object_ids = sorted({int(row.object_id) for row in source_measurements})
         objects = {
@@ -505,6 +575,7 @@ def aperture_zp_calibrate(
                 result.skipped_nonfinite += 1
                 continue
             frame_candidates.append((zp, measurement, row_frame, obj))
+        candidate_elapsed += perf_counter() - candidate_phase_started
 
         stat = None
         if frame_candidates:
@@ -610,15 +681,19 @@ def aperture_zp_calibrate(
                 _flush_output_buffer()
         output_elapsed += perf_counter() - output_started
 
+    final_output_started = perf_counter()
     _flush_output_buffer()
+    output_elapsed += perf_counter() - final_output_started
     if compact_reader_used:
         result.source_read_strategy = (
             "POSTGRESQL_COMPACT_APERTURE_CORRECTION_SHARED_SEED_V3"
             if prepare_analysis_snapshot_seed
             else "POSTGRESQL_COMPACT_APERTURE_CORRECTION_V3"
         )
-    result.timings_sec["load_source_measurements"] = perf_counter() - load_started
-    result.timings_sec["candidate_selection"] = perf_counter() - candidate_started
+    # The compact query/reconstruction timings are nested within source loading;
+    # they are reported for phase diagnosis, not as independent total-time terms.
+    result.timings_sec["load_source_measurements"] = source_measurements_elapsed
+    result.timings_sec["candidate_selection"] = candidate_elapsed
     result.timings_sec["frame_zp_fit"] = fit_elapsed
     if analysis_seed_rows and prepare_analysis_snapshot_seed:
         result._analysis_snapshot_base_rows = tuple(

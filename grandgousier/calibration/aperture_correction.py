@@ -508,6 +508,14 @@ def apply_aperture_correction(
     _reference_batch_counters: dict[str, int] = {}
     result.reference_measure_strategy = "VECTORIZED_INTERIOR_BATCH_V1"
 
+    def _count_normalized_only_source_rows(source_rows: list[Any], model: dict[str, Any]) -> None:
+        for measurement in source_rows:
+            correction = predict_aperture_correction(model, measurement.x, measurement.y)
+            if bool(model.get("accepted")) and correction is not None:
+                result.calibrated += 1
+            else:
+                result.copied_identity += 1
+
     for frame_id in source_frame_ids:
         frame_read_started = time.perf_counter() if diagnose_performance else 0.0
         source_rows, frame_rows = _load_aperture_source_rows_scalar(
@@ -519,6 +527,11 @@ def apply_aperture_correction(
         )
         frame = frame_rows.get(int(frame_id))
         if frame is None:
+            if compact_normalized_only:
+                _count_normalized_only_source_rows(
+                    source_rows,
+                    _identity_model("frame model missing"),
+                )
             continue
         frames[int(frame_id)] = frame
         result.selected_measurements += len(source_rows)
@@ -541,6 +554,8 @@ def apply_aperture_correction(
                         fwhm_header_unit=fwhm_header_unit, error="missing FITS file",
                     )
                 )
+            if compact_normalized_only:
+                _count_normalized_only_source_rows(source_rows, model)
             continue
         try:
             _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
@@ -564,6 +579,8 @@ def apply_aperture_correction(
                         error=f"failed to read frame: {type(exc).__name__}",
                     )
                 )
+            if compact_normalized_only:
+                _count_normalized_only_source_rows(source_rows, model)
             continue
 
         frame_saturation = _resolve_saturation_level(frame, header)
@@ -656,6 +673,8 @@ def apply_aperture_correction(
             )
             if diagnose_performance:
                 _frame_context_sec += time.perf_counter() - _perf_t0
+        if compact_normalized_only:
+            _count_normalized_only_source_rows(source_rows, model)
 
     result.reference_measure_batch_sources = int(_reference_batch_counters.get("batch_sources", 0))
     result.reference_measure_scalar_fallback_sources = int(
@@ -790,36 +809,28 @@ def apply_aperture_correction(
 
     _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
 
-    def _iter_output_source_rows():
-        """Read one frame at a time for the optional output/count pass."""
-
-        for frame_id in source_frame_ids:
-            source_rows, _frame_rows = _load_aperture_source_rows_scalar(
-                session,
-                source_calibration_version_id=int(source_cv.calibration_version_id),
-                frame_ids=[int(frame_id)],
-                instrument_unit_id=instrument_unit_id,
-                compact_normalized_only=compact_normalized_only,
-            )
-            yield from source_rows
-
     if not materialize_measurements:
         # Normalized-only calibrations persist the fitted frame terms below; no
-        # per-measurement aperture-correction payload is written.  The legacy
-        # path still built corrected flux/error values and large flags dicts for
-        # every source only to discard them.  Preserve the public calibrated /
-        # copied-identity counters with the minimum model applicability check.
-        for measurement in _iter_output_source_rows():
-            model = frame_models.get(int(measurement.frame_id)) or _identity_model("frame model missing")
-            correction = predict_aperture_correction(model, measurement.x, measurement.y)
-            if bool(model.get("accepted")) and correction is not None:
-                result.calibrated += 1
-            else:
-                result.copied_identity += 1
+        # per-measurement aperture-correction payload is written.  Applicability
+        # counters were computed while each frame's source rows were still in
+        # memory during the model pass.
         if diagnose_performance:
             timings["prepare_output_counts"] = time.perf_counter() - _perf_t0
             timings["prepare_output_rows"] = 0.0
     else:
+        def _iter_output_source_rows():
+            """Read one frame at a time for the optional materialized output pass."""
+
+            for frame_id in source_frame_ids:
+                source_rows, _frame_rows = _load_aperture_source_rows_scalar(
+                    session,
+                    source_calibration_version_id=int(source_cv.calibration_version_id),
+                    frame_ids=[int(frame_id)],
+                    instrument_unit_id=instrument_unit_id,
+                    compact_normalized_only=compact_normalized_only,
+                )
+                yield from source_rows
+
         _perf_t0_write = time.perf_counter() if diagnose_performance else 0.0
         if not dry_run and target_cv is not None:
             result.deleted_existing = _delete_existing_target_rows(
