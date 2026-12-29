@@ -20,7 +20,7 @@ from grandgousier.calibration.aperture_context import (
     export_aperture_context_diagnostics,
 )
 from grandgousier.calibration.normalized_terms import FrameTermInput, replace_calibration_iteration
-from grandgousier.calibration.provenance import prepare_calibration_version_for_write, set_source_calibration
+from grandgousier.calibration.provenance import prepare_calibration_version_for_write
 from grandgousier.db.bulk import DEFAULT_BULK_INSERT_BATCH_SIZE
 from grandgousier.db.measurement_io import upsert_measurement_rows
 from grandgousier.db.models import CalibrationVersion, Frame, FrameLocation, Measurement
@@ -104,15 +104,15 @@ class ApertureCorrectionResult:
     quality_gate_failures: list[str] = field(default_factory=list)
     quality_gate_thresholds: dict[str, Any] = field(default_factory=dict)
     context_analysis_status: str | None = None
-    context_frames_with_psf_shape: int = 0
-    context_plane_frames_with_psf_shape: int = 0
-    context_frames_with_header_fwhm: int = 0
+    context_frames_with_psf_shape: int | None = 0
+    context_plane_frames_with_psf_shape: int | None = 0
+    context_frames_with_header_fwhm: int | None = 0
     context_plane_gradient_mean_angle_deg: float | None = None
     context_plane_gradient_resultant_length: float | None = None
     context_plane_gradient_sign_consistency: float | None = None
     context_plane_gradient_psf_axis_delta_median_deg: float | None = None
     context_plane_time_span_minutes: float | None = None
-    context_plane_candidate_frames: int = 0
+    context_plane_candidate_frames: int | None = 0
     context_plane_candidate_gradient_mean_angle_deg: float | None = None
     context_plane_candidate_gradient_resultant_length: float | None = None
     context_plane_candidate_gradient_sign_consistency: float | None = None
@@ -366,6 +366,7 @@ def apply_aperture_correction(
     immutable_generation: bool = False,
     materialize_measurements: bool = True,
     diagnose_performance: bool = False,
+    include_context_diagnostics: bool = True,
 ) -> ApertureCorrectionResult:
     """Correct small-aperture measurements using a per-frame spatial aperture model.
 
@@ -374,6 +375,8 @@ def apply_aperture_correction(
     plane in normalized detector coordinates.  The corrected instrumental value is
     ``m_small + correction(x, y)``.  A later frame zero point absorbs the constant
     term; the scientifically relevant part here is the spatial dependence.
+    ``include_context_diagnostics`` controls only optional PSF/context diagnostics;
+    its default retains the full direct-call diagnostic behavior.
     """
 
     if frame_ids is not None and not frame_ids:
@@ -418,6 +421,7 @@ def apply_aperture_correction(
         performance_diagnostics_enabled=bool(diagnose_performance),
         timings_sec=timings,
     )
+    include_context_diagnostics = bool(include_context_diagnostics)
 
     _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
     source_cv = session.scalar(select(CalibrationVersion).where(CalibrationVersion.name == source_calibration_name))
@@ -465,17 +469,16 @@ def apply_aperture_correction(
 
     _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
     compact_normalized_only = bool(not materialize_measurements)
-    source_rows, frames = _load_aperture_source_rows_scalar(
+    source_frame_ids = _load_aperture_source_frame_ids(
         session,
         source_calibration_version_id=int(source_cv.calibration_version_id),
         frame_ids=frame_ids,
         instrument_unit_id=instrument_unit_id,
-        compact_normalized_only=compact_normalized_only,
     )
     result.source_read_strategy = (
-        "SCALAR_COMPACT_NORMALIZED_PLUS_FRAME_LOOKUP_V2"
+        "PER_FRAME_SCALAR_COMPACT_NORMALIZED_V1"
         if compact_normalized_only
-        else "SCALAR_MEASUREMENTS_PLUS_FRAME_LOOKUP_V1"
+        else "PER_FRAME_SCALAR_MEASUREMENTS_V1"
     )
     result.normalized_only_fast_path = bool(compact_normalized_only)
     result.output_prepare_strategy = (
@@ -484,20 +487,12 @@ def apply_aperture_correction(
         else "FULL_MEASUREMENT_ROWS_V1"
     )
     if diagnose_performance:
-        timings["load_source_measurements"] = time.perf_counter() - _perf_t0
-    result.selected_measurements = len(source_rows)
-
-    _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
-    grouped: dict[int, list[Any]] = {}
-    for measurement in source_rows:
-        grouped.setdefault(int(measurement.frame_id), []).append(measurement)
-    result.selected_frames = len(frames)
-    if diagnose_performance:
-        timings["group_source_measurements"] = time.perf_counter() - _perf_t0
+        timings["load_source_frame_scope"] = time.perf_counter() - _perf_t0
 
     frame_models: dict[int, dict[str, Any]] = {}
     frame_stats: list[ApertureCorrectionFrameStat] = []
     frame_contexts: list[dict[str, Any]] = []
+    frames: dict[int, Any] = {}
 
     # Lazy imports keep pure model-selection tests independent of Astropy.
     from astropy.io import fits
@@ -513,21 +508,39 @@ def apply_aperture_correction(
     _reference_batch_counters: dict[str, int] = {}
     result.reference_measure_strategy = "VECTORIZED_INTERIOR_BATCH_V1"
 
-    for frame_id in sorted(frames):
+    for frame_id in source_frame_ids:
+        frame_read_started = time.perf_counter() if diagnose_performance else 0.0
+        source_rows, frame_rows = _load_aperture_source_rows_scalar(
+            session,
+            source_calibration_version_id=int(source_cv.calibration_version_id),
+            frame_ids=[int(frame_id)],
+            instrument_unit_id=instrument_unit_id,
+            compact_normalized_only=compact_normalized_only,
+        )
+        frame = frame_rows.get(int(frame_id))
+        if frame is None:
+            continue
+        frames[int(frame_id)] = frame
+        result.selected_measurements += len(source_rows)
+        result.selected_frames += 1
+        if diagnose_performance:
+            timings["load_source_frame_rows"] = timings.get(
+                "load_source_frame_rows", 0.0
+            ) + (time.perf_counter() - frame_read_started)
         result.checked_frames += 1
-        frame = frames[frame_id]
         path = Path(frame.raw_path)
         if not path.exists():
             result.skipped_missing_file += 1
             model = _identity_model("missing FITS file")
             frame_models[frame_id] = model
             frame_stats.append(_frame_stat_from_model(frame_id, model))
-            frame_contexts.append(
-                build_frame_aperture_context(
-                    frame=frame, header=None, model=model, candidates=[],
-                    fwhm_header_unit=fwhm_header_unit, error="missing FITS file",
+            if include_context_diagnostics:
+                frame_contexts.append(
+                    build_frame_aperture_context(
+                        frame=frame, header=None, model=model, candidates=[],
+                        fwhm_header_unit=fwhm_header_unit, error="missing FITS file",
+                    )
                 )
-            )
             continue
         try:
             _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
@@ -543,13 +556,14 @@ def apply_aperture_correction(
             model = _identity_model(f"failed to read frame: {type(exc).__name__}")
             frame_models[frame_id] = model
             frame_stats.append(_frame_stat_from_model(frame_id, model))
-            frame_contexts.append(
-                build_frame_aperture_context(
-                    frame=frame, header=None, model=model, candidates=[],
-                    fwhm_header_unit=fwhm_header_unit,
-                    error=f"failed to read frame: {type(exc).__name__}",
+            if include_context_diagnostics:
+                frame_contexts.append(
+                    build_frame_aperture_context(
+                        frame=frame, header=None, model=model, candidates=[],
+                        fwhm_header_unit=fwhm_header_unit,
+                        error=f"failed to read frame: {type(exc).__name__}",
+                    )
                 )
-            )
             continue
 
         frame_saturation = _resolve_saturation_level(frame, header)
@@ -557,7 +571,7 @@ def apply_aperture_correction(
         candidates: list[dict[str, float]] = []
         eligible_measurements = [
             measurement
-            for measurement in grouped.get(frame_id, [])
+            for measurement in source_rows
             if _eligible_calibrator(measurement, max_mag_err=max_calibrator_mag_err)
         ]
         _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
@@ -595,19 +609,20 @@ def apply_aperture_correction(
             if not math.isfinite(delta) or abs(delta) > float(max_abs_correction):
                 continue
             candidate = {"x": float(measurement.x), "y": float(measurement.y), "delta": delta}
-            _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
-            shape = estimate_psf_shape(
-                data,
-                x=float(measurement.x),
-                y=float(measurement.y),
-                background=large.local_background,
-                radius_pix=float(psf_shape_radius_pix),
-            )
-            if diagnose_performance:
-                _psf_shape_sec += time.perf_counter() - _perf_t0
-                _psf_shape_calls += 1
-            if shape:
-                candidate.update(shape)
+            if include_context_diagnostics:
+                _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
+                shape = estimate_psf_shape(
+                    data,
+                    x=float(measurement.x),
+                    y=float(measurement.y),
+                    background=large.local_background,
+                    radius_pix=float(psf_shape_radius_pix),
+                )
+                if diagnose_performance:
+                    _psf_shape_sec += time.perf_counter() - _perf_t0
+                    _psf_shape_calls += 1
+                if shape:
+                    candidate.update(shape)
             candidates.append(candidate)
 
         _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
@@ -631,15 +646,16 @@ def apply_aperture_correction(
             _frame_model_fit_sec += time.perf_counter() - _perf_t0
         frame_models[frame_id] = model
         frame_stats.append(_frame_stat_from_model(frame_id, model))
-        _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
-        frame_contexts.append(
-            build_frame_aperture_context(
-                frame=frame, header=header, model=model, candidates=candidates,
-                fwhm_header_unit=fwhm_header_unit,
+        if include_context_diagnostics:
+            _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
+            frame_contexts.append(
+                build_frame_aperture_context(
+                    frame=frame, header=header, model=model, candidates=candidates,
+                    fwhm_header_unit=fwhm_header_unit,
+                )
             )
-        )
-        if diagnose_performance:
-            _frame_context_sec += time.perf_counter() - _perf_t0
+            if diagnose_performance:
+                _frame_context_sec += time.perf_counter() - _perf_t0
 
     result.reference_measure_batch_sources = int(_reference_batch_counters.get("batch_sources", 0))
     result.reference_measure_scalar_fallback_sources = int(
@@ -650,48 +666,65 @@ def apply_aperture_correction(
         timings["frame_processing_total"] = time.perf_counter() - _frame_loop_t0
         timings["fits_read"] = _fits_read_sec
         timings["reference_measurement_kernel"] = _reference_measurement_sec
-        timings["psf_shape"] = _psf_shape_sec
         timings["frame_model_fit"] = _frame_model_fit_sec
-        timings["frame_context_build"] = _frame_context_sec
+        if include_context_diagnostics:
+            timings["psf_shape"] = _psf_shape_sec
+            timings["frame_context_build"] = _frame_context_sec
         result.throughput["reference_measurement_calls"] = float(_reference_measurement_calls)
-        result.throughput["psf_shape_calls"] = float(_psf_shape_calls)
+        if include_context_diagnostics:
+            result.throughput["psf_shape_calls"] = float(_psf_shape_calls)
         if _reference_measurement_calls:
             result.throughput["reference_measurement_us_per_call"] = 1e6 * _reference_measurement_sec / _reference_measurement_calls
 
     _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
-    context_analysis = analyze_aperture_frame_context(frame_contexts)
+    if include_context_diagnostics:
+        context_analysis = analyze_aperture_frame_context(frame_contexts)
+    else:
+        context_analysis = {"status": "NOT_REQUESTED"}
     result.context_analysis = context_analysis
     result.context_analysis_status = context_analysis.get("status")
-    result.context_frames_with_psf_shape = int(context_analysis.get("n_frames_with_psf_shape") or 0)
-    result.context_plane_frames_with_psf_shape = int(
-        context_analysis.get("n_plane_frames_with_psf_shape") or 0
-    )
-    result.context_frames_with_header_fwhm = int(context_analysis.get("n_frames_with_header_fwhm") or 0)
-    result.context_plane_gradient_mean_angle_deg = _finite_or_none(
-        context_analysis.get("plane_gradient_mean_angle_deg")
-    )
-    result.context_plane_gradient_resultant_length = _finite_or_none(
-        context_analysis.get("plane_gradient_resultant_length")
-    )
-    result.context_plane_gradient_sign_consistency = _finite_or_none(
-        context_analysis.get("plane_gradient_sign_consistency")
-    )
-    result.context_plane_gradient_psf_axis_delta_median_deg = _finite_or_none(
-        context_analysis.get("plane_gradient_psf_axis_delta_median_deg")
-    )
-    result.context_plane_time_span_minutes = _finite_or_none(
-        context_analysis.get("plane_time_span_minutes")
-    )
-    result.context_plane_candidate_frames = int(context_analysis.get("n_plane_candidate_frames") or 0)
-    result.context_plane_candidate_gradient_mean_angle_deg = _finite_or_none(
-        context_analysis.get("plane_candidate_gradient_mean_angle_deg")
-    )
-    result.context_plane_candidate_gradient_resultant_length = _finite_or_none(
-        context_analysis.get("plane_candidate_gradient_resultant_length")
-    )
-    result.context_plane_candidate_gradient_sign_consistency = _finite_or_none(
-        context_analysis.get("plane_candidate_gradient_sign_consistency")
-    )
+    if include_context_diagnostics:
+        result.context_frames_with_psf_shape = int(
+            context_analysis.get("n_frames_with_psf_shape") or 0
+        )
+        result.context_plane_frames_with_psf_shape = int(
+            context_analysis.get("n_plane_frames_with_psf_shape") or 0
+        )
+        result.context_frames_with_header_fwhm = int(
+            context_analysis.get("n_frames_with_header_fwhm") or 0
+        )
+        result.context_plane_gradient_mean_angle_deg = _finite_or_none(
+            context_analysis.get("plane_gradient_mean_angle_deg")
+        )
+        result.context_plane_gradient_resultant_length = _finite_or_none(
+            context_analysis.get("plane_gradient_resultant_length")
+        )
+        result.context_plane_gradient_sign_consistency = _finite_or_none(
+            context_analysis.get("plane_gradient_sign_consistency")
+        )
+        result.context_plane_gradient_psf_axis_delta_median_deg = _finite_or_none(
+            context_analysis.get("plane_gradient_psf_axis_delta_median_deg")
+        )
+        result.context_plane_time_span_minutes = _finite_or_none(
+            context_analysis.get("plane_time_span_minutes")
+        )
+        result.context_plane_candidate_frames = int(
+            context_analysis.get("n_plane_candidate_frames") or 0
+        )
+        result.context_plane_candidate_gradient_mean_angle_deg = _finite_or_none(
+            context_analysis.get("plane_candidate_gradient_mean_angle_deg")
+        )
+        result.context_plane_candidate_gradient_resultant_length = _finite_or_none(
+            context_analysis.get("plane_candidate_gradient_resultant_length")
+        )
+        result.context_plane_candidate_gradient_sign_consistency = _finite_or_none(
+            context_analysis.get("plane_candidate_gradient_sign_consistency")
+        )
+    else:
+        result.context_frames_with_psf_shape = None
+        result.context_plane_frames_with_psf_shape = None
+        result.context_frames_with_header_fwhm = None
+        result.context_plane_candidate_frames = None
 
     accepted_stats = [stat for stat in frame_stats if stat.accepted]
     result.frames_with_model = len(accepted_stats)
@@ -751,17 +784,32 @@ def apply_aperture_correction(
         )
     result.quality_gate_passed = not result.quality_gate_failures and bool(accepted_stats)
     if diagnose_performance:
-        timings["context_analysis_and_quality"] = time.perf_counter() - _perf_t0
+        timings["quality_gate"] = time.perf_counter() - _perf_t0
+        if include_context_diagnostics:
+            timings["context_analysis_and_quality"] = timings["quality_gate"]
 
     _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
-    rows_to_insert: list[dict[str, Any]] = []
+
+    def _iter_output_source_rows():
+        """Read one frame at a time for the optional output/count pass."""
+
+        for frame_id in source_frame_ids:
+            source_rows, _frame_rows = _load_aperture_source_rows_scalar(
+                session,
+                source_calibration_version_id=int(source_cv.calibration_version_id),
+                frame_ids=[int(frame_id)],
+                instrument_unit_id=instrument_unit_id,
+                compact_normalized_only=compact_normalized_only,
+            )
+            yield from source_rows
+
     if not materialize_measurements:
         # Normalized-only calibrations persist the fitted frame terms below; no
         # per-measurement aperture-correction payload is written.  The legacy
         # path still built corrected flux/error values and large flags dicts for
         # every source only to discard them.  Preserve the public calibrated /
         # copied-identity counters with the minimum model applicability check.
-        for measurement in source_rows:
+        for measurement in _iter_output_source_rows():
             model = frame_models.get(int(measurement.frame_id)) or _identity_model("frame model missing")
             correction = predict_aperture_correction(model, measurement.x, measurement.y)
             if bool(model.get("accepted")) and correction is not None:
@@ -772,7 +820,30 @@ def apply_aperture_correction(
             timings["prepare_output_counts"] = time.perf_counter() - _perf_t0
             timings["prepare_output_rows"] = 0.0
     else:
-        for measurement in source_rows:
+        _perf_t0_write = time.perf_counter() if diagnose_performance else 0.0
+        if not dry_run and target_cv is not None:
+            result.deleted_existing = _delete_existing_target_rows(
+                session,
+                target_calibration_version_id=int(target_cv.calibration_version_id),
+                frame_ids=frame_ids,
+                instrument_unit_id=instrument_unit_id,
+            )
+
+        output_buffer: list[dict[str, Any]] = []
+        output_buffer_limit = max(1, int(insert_batch_size))
+
+        def _flush_output_buffer() -> None:
+            if not output_buffer:
+                return
+            result.insert_batches += upsert_measurement_rows(
+                session,
+                output_buffer,
+                insert_batch_size=insert_batch_size,
+            )
+            result.inserted_or_updated += len(output_buffer)
+            output_buffer.clear()
+
+        for measurement in _iter_output_source_rows():
             model = frame_models.get(int(measurement.frame_id)) or _identity_model("frame model missing")
             correction = predict_aperture_correction(model, measurement.x, measurement.y)
             applied = bool(model.get("accepted")) and correction is not None
@@ -838,7 +909,7 @@ def apply_aperture_correction(
             )
             if dry_run or target_cv is None:
                 continue
-            rows_to_insert.append(
+            output_buffer.append(
                 {
                     "object_id": measurement.object_id,
                     "frame_id": measurement.frame_id,
@@ -860,27 +931,15 @@ def apply_aperture_correction(
                     "flags": flags,
                 }
             )
+            if len(output_buffer) >= output_buffer_limit:
+                _flush_output_buffer()
+        _flush_output_buffer()
+        if diagnose_performance:
+            timings["materialized_measurement_write"] = (
+                time.perf_counter() - _perf_t0_write
+            )
         if diagnose_performance:
             timings["prepare_output_rows"] = time.perf_counter() - _perf_t0
-
-    if not dry_run and target_cv is not None:
-        if materialize_measurements:
-            _perf_t0 = time.perf_counter() if diagnose_performance else 0.0
-            result.deleted_existing = _delete_existing_target_rows(
-                session,
-                target_calibration_version_id=int(target_cv.calibration_version_id),
-                frame_ids=frame_ids,
-                instrument_unit_id=instrument_unit_id,
-            )
-            if rows_to_insert:
-                result.insert_batches = upsert_measurement_rows(
-                    session,
-                    rows_to_insert,
-                    insert_batch_size=insert_batch_size,
-                )
-                result.inserted_or_updated = len(rows_to_insert)
-            if diagnose_performance:
-                timings["materialized_measurement_write"] = time.perf_counter() - _perf_t0
         params = dict(target_cv.parameters or {})
         params.update(
             {
@@ -1023,18 +1082,25 @@ def apply_aperture_correction(
             frame_contexts=frame_contexts,
             out_dir=out_dir,
         )
-        context_summary_path, context_frames_path, context_plot_path = export_aperture_context_diagnostics(
-            rows=frame_contexts,
-            analysis=context_analysis,
-            out_dir=out_dir,
-        )
         result.diagnostics_summary_json = str(summary_path)
         result.diagnostics_frames_csv = str(frames_path)
-        result.diagnostics_context_summary_json = str(context_summary_path)
-        result.diagnostics_context_frames_csv = str(context_frames_path)
-        result.diagnostics_context_plot_png = str(context_plot_path) if context_plot_path else None
-        if context_plot_path is None:
-            result.warnings.append("aperture context plot was not generated; Matplotlib may be unavailable")
+        if include_context_diagnostics:
+            context_summary_path, context_frames_path, context_plot_path = (
+                export_aperture_context_diagnostics(
+                    rows=frame_contexts,
+                    analysis=context_analysis,
+                    out_dir=out_dir,
+                )
+            )
+            result.diagnostics_context_summary_json = str(context_summary_path)
+            result.diagnostics_context_frames_csv = str(context_frames_path)
+            result.diagnostics_context_plot_png = (
+                str(context_plot_path) if context_plot_path else None
+            )
+            if context_plot_path is None:
+                result.warnings.append(
+                    "aperture context plot was not generated; Matplotlib may be unavailable"
+                )
         if diagnose_performance:
             timings["diagnostics_export"] = time.perf_counter() - _perf_t0
 
@@ -1462,6 +1528,44 @@ def _delete_existing_target_rows(
         stmt = stmt.where(Measurement.frame_id.in_(frame_subquery))
     res = session.execute(stmt)
     return int(res.rowcount or 0)
+
+
+def _load_aperture_source_frame_ids(
+    session: Session,
+    *,
+    source_calibration_version_id: int,
+    frame_ids: list[int] | None,
+    instrument_unit_id: int | None,
+) -> list[int]:
+    """Discover the frame scope without retaining measurement rows."""
+
+    # Lightweight unit-test/session doubles may only expose the historical
+    # scalar loader.  Keep that compatibility fallback bounded to the requested
+    # scope; PostgreSQL/SQLAlchemy sessions use the distinct frame-ID query.
+    if not callable(getattr(session, "scalars", None)):
+        _rows, frames = _load_aperture_source_rows_scalar(
+            session,
+            source_calibration_version_id=source_calibration_version_id,
+            frame_ids=frame_ids,
+            instrument_unit_id=instrument_unit_id,
+        )
+        return sorted(int(value) for value in frames)
+
+    stmt = select(Measurement.frame_id).where(
+        Measurement.calibration_version_id == int(source_calibration_version_id)
+    )
+    if frame_ids is not None:
+        stmt = stmt.where(Measurement.frame_id.in_([int(value) for value in frame_ids]))
+    if instrument_unit_id is not None:
+        stmt = stmt.join(Frame, Frame.frame_id == Measurement.frame_id).where(
+            Frame.instrument_unit_id == int(instrument_unit_id)
+        )
+    return [
+        int(value)
+        for value in session.scalars(
+            stmt.distinct().order_by(Measurement.frame_id)
+        ).all()
+    ]
 
 
 def _load_aperture_source_rows_scalar(

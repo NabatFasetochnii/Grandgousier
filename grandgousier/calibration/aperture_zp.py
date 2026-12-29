@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
 from dataclasses import dataclass, field
-from statistics import median
 from time import perf_counter
 from typing import Any, Mapping
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from tqdm import tqdm
 
 from grandgousier.db.bulk import DEFAULT_BULK_INSERT_BATCH_SIZE
 from grandgousier.db.measurement_io import upsert_measurement_rows
@@ -17,13 +14,15 @@ from grandgousier.db.models import (
     CalibrationFrameTerm,
     CalibrationVersion,
     Frame,
-    InstrumentUnit,
     Measurement,
     Object,
 )
 from grandgousier.calibration.normalized_terms import FrameTermInput, replace_calibration_iteration
-from grandgousier.calibration.provenance import prepare_calibration_version_for_write, set_source_calibration
-from grandgousier.photometry.calibration_view import load_calibration_photometry_view
+from grandgousier.calibration.provenance import prepare_calibration_version_for_write
+from grandgousier.photometry.calibration_view import (
+    load_calibration_frame_ids,
+    load_calibration_photometry_view,
+)
 
 
 @dataclass
@@ -369,225 +368,272 @@ def aperture_zp_calibrate(
         result.target_calibration_version_id = target_cv.calibration_version_id
 
     load_started = perf_counter()
-    compact_rows = None
-    if not materialize_measurements:
-        compact_rows = _load_compact_normalized_aperture_correction_source(
-            session,
-            source_cv=source_cv,
-            frame_ids=frame_ids,
-            instrument_unit_id=instrument_unit_id,
-            result=result,
-            prepare_analysis_snapshot_seed=prepare_analysis_snapshot_seed,
-        )
-    if compact_rows is not None:
-        source_measurements = compact_rows
-        result.source_read_strategy = (
-            "POSTGRESQL_COMPACT_APERTURE_CORRECTION_SHARED_SEED_V2"
-            if prepare_analysis_snapshot_seed
-            else "POSTGRESQL_COMPACT_APERTURE_CORRECTION_V1"
-        )
-        result.normalized_only_fast_path = True
-    else:
+    if not callable(getattr(session, "scalars", None)):
+        # Preserve compatibility with lightweight read-only test doubles that
+        # expose only the historical calibration-view call.
         view = load_calibration_photometry_view(
             session,
             calibration_version_id=int(source_cv.calibration_version_id),
             frame_ids=frame_ids,
             prefer_science=False,
         )
-        source_measurements = list(view.rows)
-
-    frame_ids_needed = sorted({int(row.frame_id) for row in source_measurements})
-    object_ids_needed = sorted({int(row.object_id) for row in source_measurements})
-    frames = {
-        int(row.frame_id): row
-        for row in session.scalars(select(Frame).where(Frame.frame_id.in_(frame_ids_needed))).all()
-    } if frame_ids_needed else {}
-    objects = {
-        int(row.object_id): row
-        for row in session.scalars(select(Object).where(Object.object_id.in_(object_ids_needed))).all()
-    } if object_ids_needed else {}
-    instrument_ids = sorted(
-        {
-            int(frame.instrument_unit_id)
-            for frame in frames.values()
-            if frame.instrument_unit_id is not None
-        }
-    )
-    instrument_units = {
-        int(row.instrument_unit_id): row
-        for row in session.scalars(
-            select(InstrumentUnit).where(InstrumentUnit.instrument_unit_id.in_(instrument_ids))
-        ).all()
-    } if instrument_ids else {}
-    rows = []
-    for measurement in source_measurements:
-        frame = frames.get(int(measurement.frame_id))
-        obj = objects.get(int(measurement.object_id))
-        if frame is None or obj is None:
-            continue
-        if instrument_unit_id is not None and frame.instrument_unit_id != int(instrument_unit_id):
-            continue
-        iu = (
-            instrument_units.get(int(frame.instrument_unit_id))
-            if frame.instrument_unit_id is not None
-            else None
+        source_frame_ids = sorted({int(row.frame_id) for row in view.rows})
+    else:
+        source_frame_ids = load_calibration_frame_ids(
+            session,
+            calibration_version_id=int(source_cv.calibration_version_id),
+            frame_ids=frame_ids,
+            instrument_unit_id=instrument_unit_id,
         )
-        rows.append((measurement, frame, obj, iu))
-    rows.sort(key=lambda item: (int(item[1].frame_id), int(item[0].object_id)))
-    result.selected_measurements = len(rows)
-    result.timings_sec["load_source_measurements"] = perf_counter() - load_started
+    result.source_read_strategy = "PER_FRAME_CALIBRATION_VIEW_V2"
+    result.timings_sec["load_source_frame_scope"] = perf_counter() - load_started
 
-    candidate_started = perf_counter()
-    frame_candidates: dict[int, list[tuple[float, object, Frame, Object]]] = defaultdict(list)
-    source_rows: list[tuple[object, Frame, Object, InstrumentUnit | None]] = []
-    for measurement, frame, obj, iu in rows:
-        result.checked_measurements += 1
-        flags = measurement.flags or {}
-        if flags.get("catalog_name") != catalog_name:
-            result.skipped_other_catalog += 1
-            continue
-        source_rows.append((measurement, frame, obj, iu))
-
-        if measurement.mag_inst is None:
-            result.skipped_no_mag_inst += 1
-            continue
-        try:
-            mag_inst = float(measurement.mag_inst)
-        except Exception:
-            result.skipped_nonfinite += 1
-            continue
-        if not math.isfinite(mag_inst):
-            result.skipped_nonfinite += 1
-            continue
-
-        if exclude_saturated and bool(flags.get("saturated_or_near_saturated")):
-            result.skipped_saturated += 1
-            continue
-
-        if max_mag_err is not None and measurement.mag_err is not None:
-            try:
-                if float(measurement.mag_err) > float(max_mag_err):
-                    result.skipped_bad_mag_err += 1
-                    continue
-            except Exception:
-                pass
-
-        ref_mag = _get_ref_mag(obj, mag_key)
-        if ref_mag is None:
-            result.skipped_no_ref_mag += 1
-            continue
-
-        zp = float(ref_mag) - mag_inst
-        if not math.isfinite(zp):
-            result.skipped_nonfinite += 1
-            continue
-        frame_candidates[int(frame.frame_id)].append((zp, measurement, frame, obj))
-
-    result.selected_frames = len(frame_candidates)
-    result.timings_sec["candidate_selection"] = perf_counter() - candidate_started
-
-    fit_started = perf_counter()
+    compact_reader_supported = bool(not materialize_measurements)
+    compact_reader_used = False
+    analysis_seed_rows: list[dict[str, Any]] = []
+    downstream_seed_rows: list[dict[str, Any]] = []
+    result.selected_measurements = 0
+    result.selected_frames = 0
+    result_frames_with_zp: list[float] = []
     frame_stats: dict[int, ApertureZpFrameStat] = {}
     all_frame_stats: dict[int, ApertureZpFrameStat] = {}
-    for frame_id, values in sorted(frame_candidates.items()):
-        zps = [v[0] for v in values]
-        clipped = _sigma_clip(zps, sigma=clip_sigma, n_iterations=n_iterations)
-        stat = ApertureZpFrameStat(frame_id=frame_id, n_candidates=len(zps), n_used=len(clipped))
-        if len(clipped) < int(min_ref_stars_per_frame):
-            stat.rejection_reason = "TOO_FEW_REFERENCE_STARS"
-        else:
-            stat.zp_median = _median(clipped)
-            stat.zp_mad = _mad(clipped)
-            stat.zp_std = _std(clipped)
-            if max_zp_mad is not None and (stat.zp_mad is None or stat.zp_mad > float(max_zp_mad)):
-                stat.rejection_reason = "ZP_MAD_TOO_HIGH"
+    candidate_started = perf_counter()
+    fit_elapsed = 0.0
+
+    output_buffer: list[dict[str, Any]] = []
+    output_buffer_limit = max(1, int(insert_batch_size))
+
+    def _flush_output_buffer() -> None:
+        if not output_buffer:
+            return
+        result.insert_batches += upsert_measurement_rows(
+            session,
+            output_buffer,
+            insert_batch_size=insert_batch_size,
+        )
+        result.inserted_or_updated += len(output_buffer)
+        output_buffer.clear()
+
+    output_elapsed = 0.0
+    for frame_id in source_frame_ids:
+        if compact_reader_supported:
+            compact_rows = _load_compact_normalized_aperture_correction_source(
+                session,
+                source_cv=source_cv,
+                frame_ids=[int(frame_id)],
+                instrument_unit_id=instrument_unit_id,
+                result=result,
+                prepare_analysis_snapshot_seed=prepare_analysis_snapshot_seed,
+            )
+            if compact_rows is None:
+                compact_reader_supported = False
             else:
-                stat.accepted = True
-                frame_stats[frame_id] = stat
-        all_frame_stats[frame_id] = stat
+                source_measurements = compact_rows
+                compact_reader_used = True
+                result.normalized_only_fast_path = True
+                if prepare_analysis_snapshot_seed:
+                    analysis_seed_rows.extend(
+                        getattr(result, "_analysis_snapshot_base_rows", ()) or ()
+                    )
+        if not compact_reader_supported:
+            view = load_calibration_photometry_view(
+                session,
+                calibration_version_id=int(source_cv.calibration_version_id),
+                frame_ids=[int(frame_id)],
+                prefer_science=False,
+            )
+            source_measurements = list(view.rows)
 
-    result.frames_with_zp = len(frame_stats)
-    frame_zps = [s.zp_median for s in frame_stats.values() if s.zp_median is not None and math.isfinite(s.zp_median)]
-    result.frame_zp_median = _median(frame_zps) if frame_zps else None
-    result.frame_zp_mad = _mad(frame_zps) if frame_zps else None
-    result.timings_sec["frame_zp_fit"] = perf_counter() - fit_started
+        frame = session.get(Frame, int(frame_id))
+        if frame is None:
+            continue
+        object_ids = sorted({int(row.object_id) for row in source_measurements})
+        objects = {
+            int(row.object_id): row
+            for row in session.scalars(
+                select(Object).where(Object.object_id.in_(object_ids))
+            ).all()
+        } if object_ids else {}
+        rows_for_frame = [
+            (measurement, frame, objects.get(int(measurement.object_id)))
+            for measurement in source_measurements
+            if objects.get(int(measurement.object_id)) is not None
+        ]
+        rows_for_frame.sort(key=lambda item: int(item[0].object_id))
+        result.selected_measurements += len(rows_for_frame)
+        result.checked_measurements += len(rows_for_frame)
+        catalog_rows: list[tuple[Any, Frame, Object]] = []
+        frame_candidates: list[tuple[float, Any, Frame, Object]] = []
+        for measurement, row_frame, obj in rows_for_frame:
+            flags = measurement.flags or {}
+            if flags.get("catalog_name") != catalog_name:
+                result.skipped_other_catalog += 1
+                continue
+            catalog_rows.append((measurement, row_frame, obj))
 
-    finalize_started = perf_counter()
-    rows_to_insert = []
-    downstream_seed_rows: list[dict[str, Any]] = []
-    for measurement, frame, obj, iu in tqdm(source_rows, desc="Aperture ZP calibration", unit="meas"):
-        stat = frame_stats.get(int(frame.frame_id))
-        if stat is None or stat.zp_median is None:
-            result.skipped_no_frame_zp += 1
-            continue
-        if measurement.mag_inst is None:
-            result.skipped_no_mag_inst += 1
-            continue
-        try:
-            mag_inst = float(measurement.mag_inst)
-            zp = float(stat.zp_median)
-        except Exception:
-            result.skipped_nonfinite += 1
-            continue
-        if not math.isfinite(mag_inst) or not math.isfinite(zp):
-            result.skipped_nonfinite += 1
-            continue
+            if measurement.mag_inst is None:
+                result.skipped_no_mag_inst += 1
+                continue
+            try:
+                mag_inst = float(measurement.mag_inst)
+            except Exception:
+                result.skipped_nonfinite += 1
+                continue
+            if not math.isfinite(mag_inst):
+                result.skipped_nonfinite += 1
+                continue
 
-        mag_cal = mag_inst + zp
-        result.calibrated += 1
-        if prepare_downstream_seed:
-            downstream_seed_rows.append(
+            if exclude_saturated and bool(flags.get("saturated_or_near_saturated")):
+                result.skipped_saturated += 1
+                continue
+
+            if max_mag_err is not None and measurement.mag_err is not None:
+                try:
+                    if float(measurement.mag_err) > float(max_mag_err):
+                        result.skipped_bad_mag_err += 1
+                        continue
+                except Exception:
+                    pass
+
+            ref_mag = _get_ref_mag(obj, mag_key)
+            if ref_mag is None:
+                result.skipped_no_ref_mag += 1
+                continue
+
+            zp = float(ref_mag) - mag_inst
+            if not math.isfinite(zp):
+                result.skipped_nonfinite += 1
+                continue
+            frame_candidates.append((zp, measurement, row_frame, obj))
+
+        stat = None
+        if frame_candidates:
+            result.selected_frames += 1
+            zps = [value[0] for value in frame_candidates]
+            fit_started = perf_counter()
+            clipped = _sigma_clip(zps, sigma=clip_sigma, n_iterations=n_iterations)
+            stat = ApertureZpFrameStat(
+                frame_id=int(frame_id),
+                n_candidates=len(zps),
+                n_used=len(clipped),
+            )
+            if len(clipped) < int(min_ref_stars_per_frame):
+                stat.rejection_reason = "TOO_FEW_REFERENCE_STARS"
+            else:
+                stat.zp_median = _median(clipped)
+                stat.zp_mad = _mad(clipped)
+                stat.zp_std = _std(clipped)
+                if max_zp_mad is not None and (
+                    stat.zp_mad is None or stat.zp_mad > float(max_zp_mad)
+                ):
+                    stat.rejection_reason = "ZP_MAD_TOO_HIGH"
+                else:
+                    stat.accepted = True
+                    frame_stats[int(frame_id)] = stat
+                    if stat.zp_median is not None and math.isfinite(stat.zp_median):
+                        result_frames_with_zp.append(float(stat.zp_median))
+            all_frame_stats[int(frame_id)] = stat
+            fit_elapsed += perf_counter() - fit_started
+
+        output_started = perf_counter()
+        for measurement, _row_frame, _obj in catalog_rows:
+            if stat is None or not stat.accepted or stat.zp_median is None:
+                result.skipped_no_frame_zp += 1
+                continue
+            if measurement.mag_inst is None:
+                result.skipped_no_mag_inst += 1
+                continue
+            try:
+                mag_inst = float(measurement.mag_inst)
+                zp = float(stat.zp_median)
+            except Exception:
+                result.skipped_nonfinite += 1
+                continue
+            if not math.isfinite(mag_inst) or not math.isfinite(zp):
+                result.skipped_nonfinite += 1
+                continue
+
+            mag_cal = mag_inst + zp
+            result.calibrated += 1
+            if prepare_downstream_seed:
+                downstream_seed_rows.append(
+                    {
+                        "object_id": int(measurement.object_id),
+                        "frame_id": int(measurement.frame_id),
+                        "mag_inst": float(mag_inst),
+                        "mag_cal": float(mag_cal),
+                        "catalog_name": catalog_name,
+                    }
+                )
+            if dry_run or target_cv is None or not materialize_measurements:
+                continue
+
+            flags = dict(measurement.flags or {})
+            flags.update(
                 {
-                    "object_id": int(measurement.object_id),
-                    "frame_id": int(measurement.frame_id),
-                    "mag_inst": float(mag_inst),
-                    "mag_cal": float(mag_cal),
+                    "calibration_stage": "aperture_frame_zp",
+                    "source_calibration_version_id": source_cv.calibration_version_id,
+                    "source_calibration_name": source_cv.name,
                     "catalog_name": catalog_name,
+                    "mag_key": mag_key,
+                    "frame_aperture_zp": stat.zp_median,
+                    "frame_aperture_zp_mad": stat.zp_mad,
+                    "frame_aperture_zp_std": stat.zp_std,
+                    "frame_aperture_zp_n": stat.n_used,
+                    "frame_aperture_zp_candidates": stat.n_candidates,
+                    "warning": "diagnostic aperture zero point; color term is not applied",
                 }
             )
-        if dry_run or target_cv is None or not materialize_measurements:
-            continue
+            output_buffer.append(
+                {
+                    "object_id": measurement.object_id,
+                    "frame_id": measurement.frame_id,
+                    "calibration_version_id": target_cv.calibration_version_id,
+                    "x": measurement.x,
+                    "y": measurement.y,
+                    "flux": measurement.flux,
+                    "flux_err": measurement.flux_err,
+                    "mag_inst": measurement.mag_inst,
+                    "mag_cal": mag_cal,
+                    "mag_err": measurement.mag_err_random if measurement.mag_err_random is not None else measurement.mag_err,
+                    "mag_err_random": measurement.mag_err_random if measurement.mag_err_random is not None else measurement.mag_err,
+                    "mag_err_systematic": measurement.mag_err_systematic,
+                    "aperture_radius_pix": measurement.aperture_radius_pix,
+                    "local_background": measurement.local_background,
+                    "local_zp_correction": stat.zp_median,
+                    "centroid_dx_pix": measurement.centroid_dx_pix,
+                    "centroid_dy_pix": measurement.centroid_dy_pix,
+                    "flags": flags,
+                }
+            )
+            if len(output_buffer) >= output_buffer_limit:
+                _flush_output_buffer()
+        output_elapsed += perf_counter() - output_started
 
-        flags = dict(measurement.flags or {})
-        flags.update(
-            {
-                "calibration_stage": "aperture_frame_zp",
-                "source_calibration_version_id": source_cv.calibration_version_id,
-                "source_calibration_name": source_cv.name,
-                "catalog_name": catalog_name,
-                "mag_key": mag_key,
-                "frame_aperture_zp": stat.zp_median,
-                "frame_aperture_zp_mad": stat.zp_mad,
-                "frame_aperture_zp_std": stat.zp_std,
-                "frame_aperture_zp_n": stat.n_used,
-                "frame_aperture_zp_candidates": stat.n_candidates,
-                "warning": "diagnostic aperture zero point; color term is not applied",
-            }
+    _flush_output_buffer()
+    if compact_reader_used:
+        result.source_read_strategy = (
+            "POSTGRESQL_COMPACT_APERTURE_CORRECTION_SHARED_SEED_V3"
+            if prepare_analysis_snapshot_seed
+            else "POSTGRESQL_COMPACT_APERTURE_CORRECTION_V3"
         )
-        rows_to_insert.append(
-            {
-                "object_id": measurement.object_id,
-                "frame_id": measurement.frame_id,
-                "calibration_version_id": target_cv.calibration_version_id,
-                "x": measurement.x,
-                "y": measurement.y,
-                "flux": measurement.flux,
-                "flux_err": measurement.flux_err,
-                "mag_inst": measurement.mag_inst,
-                "mag_cal": mag_cal,
-                "mag_err": measurement.mag_err_random if measurement.mag_err_random is not None else measurement.mag_err,
-                "mag_err_random": measurement.mag_err_random if measurement.mag_err_random is not None else measurement.mag_err,
-                "mag_err_systematic": measurement.mag_err_systematic,
-                "aperture_radius_pix": measurement.aperture_radius_pix,
-                "local_background": measurement.local_background,
-                "local_zp_correction": stat.zp_median,
-                "centroid_dx_pix": measurement.centroid_dx_pix,
-                "centroid_dy_pix": measurement.centroid_dy_pix,
-                "flags": flags,
-            }
+    result.timings_sec["load_source_measurements"] = perf_counter() - load_started
+    result.timings_sec["candidate_selection"] = perf_counter() - candidate_started
+    result.timings_sec["frame_zp_fit"] = fit_elapsed
+    if analysis_seed_rows and prepare_analysis_snapshot_seed:
+        result._analysis_snapshot_base_rows = tuple(
+            sorted(
+                analysis_seed_rows,
+                key=lambda row: (int(row["object_id"]), int(row["frame_id"])),
+            )
         )
+        result.analysis_snapshot_seed_prepared = True
+        result.analysis_snapshot_seed_rows = len(result._analysis_snapshot_base_rows)
 
-    result.timings_sec["finalize_measurements"] = perf_counter() - finalize_started
+    result.frames_with_zp = len(frame_stats)
+    result.frame_zp_median = _median(result_frames_with_zp) if result_frames_with_zp else None
+    result.frame_zp_mad = _mad(result_frames_with_zp) if result_frames_with_zp else None
+    result.timings_sec["finalize_measurements"] = output_elapsed
     if prepare_downstream_seed:
         seed_started = perf_counter()
         result._ensemble_input_rows = tuple(
@@ -599,14 +645,6 @@ def aperture_zp_calibrate(
         result.downstream_seed_prepared = True
         result.downstream_seed_rows = len(downstream_seed_rows)
         result.timings_sec["downstream_seed_prepare"] = perf_counter() - seed_started
-
-    if rows_to_insert and materialize_measurements:
-        result.insert_batches = upsert_measurement_rows(
-            session,
-            rows_to_insert,
-            insert_batch_size=insert_batch_size,
-        )
-        result.inserted_or_updated = len(rows_to_insert)
 
     normalized_started = perf_counter()
     if not dry_run and target_cv is not None:

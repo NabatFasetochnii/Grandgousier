@@ -78,6 +78,7 @@ def run_frame_pre_qc(
     sample_bad_limit: int = 10,
     dry_run: bool = False,
     capture_detection_seeds: bool = False,
+    detailed_percentiles: bool = True,
 ) -> FramePreQcResult:
     """Run cheap frame-level QC before expensive forced photometry.
 
@@ -126,6 +127,7 @@ def run_frame_pre_qc(
                 max_saturated_fraction=max_saturated_fraction,
                 min_finite_fraction=min_finite_fraction,
                 capture_detection_seed=capture_detection_seeds,
+                detailed_percentiles=detailed_percentiles,
             )
             detection_seed = qc.pop("_detection_seed", None)
             if isinstance(detection_seed, dict):
@@ -185,6 +187,7 @@ def analyze_frame_image(
     max_saturated_fraction: float | None,
     min_finite_fraction: float,
     capture_detection_seed: bool = False,
+    detailed_percentiles: bool = True,
 ) -> dict[str, Any]:
     finite = np.isfinite(data)
     n_pix = int(data.size)
@@ -220,7 +223,6 @@ def analyze_frame_image(
             "background_median": median,
         }
 
-    p01, p05, p95, p99, p999 = [float(v) for v in np.nanpercentile(values, [1, 5, 95, 99, 99.9])]
     threshold = float(median + threshold_sigma * sigma)
     bright_mask = finite & (data > threshold)
     bright_fraction = float(np.count_nonzero(bright_mask) / max(1, n_finite))
@@ -266,11 +268,6 @@ def analyze_frame_image(
         "finite_fraction": finite_fraction,
         "background_median": median,
         "background_mad_sigma": sigma,
-        "p01": p01,
-        "p05": p05,
-        "p95": p95,
-        "p99": p99,
-        "p999": p999,
         "threshold_sigma": float(threshold_sigma),
         "threshold_adu": threshold,
         "n_local_maxima_before_cap": n_local_maxima,
@@ -281,6 +278,19 @@ def analyze_frame_image(
         "bright_fraction": bright_fraction,
         "saturated_fraction_proxy": saturated_fraction,
     }
+    if detailed_percentiles:
+        p01, p05, p95, p99, p999 = [
+            float(v) for v in np.nanpercentile(values, [1, 5, 95, 99, 99.9])
+        ]
+        result.update(
+            {
+                "p01": p01,
+                "p05": p05,
+                "p95": p95,
+                "p99": p99,
+                "p999": p999,
+            }
+        )
     if capture_detection_seed:
         # Same threshold and same _local_maxima implementation are used by the
         # immediately following detection step. Keep the coordinates only in

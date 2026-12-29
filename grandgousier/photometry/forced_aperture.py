@@ -22,7 +22,6 @@ from grandgousier.calibration.provenance import (
 )
 from grandgousier.astrometry.gaia_wcs_com import (
     GAIA_WCS_COM_ALGORITHM,
-    GAIA_WCS_COM_POLICY,
     build_gaia_wcs_com_policy,
     build_gaia_wcs_com_refinements,
     compose_final_center,
@@ -62,7 +61,6 @@ from grandgousier.db.models import (
     Frame,
     FrameCatalogLink,
     FrameStatus,
-    InstrumentUnit,
     Measurement,
     DetectionCatalogMatch,
     DetectionRun,
@@ -94,6 +92,10 @@ class ForcedPhotometryResult:
     prefetched_link_rows: int = 0
     direct_copy_rows: int = 0
     direct_copy_batches: int = 0
+    direct_copy_serialization_sec: float = 0.0
+    direct_copy_boundary_sec: float = 0.0
+    # Historical total: client-side row preparation/serialization plus the
+    # driver COPY boundary. Neither component is server-only time.
     direct_copy_sec: float = 0.0
     staging_rows: int = 0
     staging_copy_batches: int = 0
@@ -167,6 +169,7 @@ class ForcedPhotometryResult:
     scintillation_fraction_median: float | None = None
     diagnostics_summary_json: str | None = None
     diagnostics_frames_csv: str | None = None
+    error_diagnostics_status: str = "NOT_REQUESTED"
     performance_diagnostics_enabled: bool = False
     performance_timing_algorithm: str = "OFF"
     timings_sec: dict[str, float] = field(default_factory=dict)
@@ -533,6 +536,7 @@ def run_forced_aperture_photometry(
     site_altitude_m: float | None = None,
     diagnostics_out_dir: str | Path | None = None,
     diagnose_performance: bool = False,
+    include_error_diagnostics: bool | None = None,
     immutable_generation: bool = False,
     field_id: int | None = None,
     series_id: int | None = None,
@@ -626,6 +630,9 @@ def run_forced_aperture_photometry(
         {"fwhm_header_unit": fwhm_header_unit, **dict(astrometric_centering_policy or {})}
     )
     candidate_pair_evidence_by_frame = candidate_pair_evidence_by_frame or {}
+    if include_error_diagnostics is None:
+        include_error_diagnostics = bool(diagnostics_out_dir is not None)
+    include_error_diagnostics = bool(include_error_diagnostics)
 
     result = ForcedPhotometryResult(
         dry_run=dry_run,
@@ -639,6 +646,9 @@ def run_forced_aperture_photometry(
         performance_diagnostics_enabled=bool(diagnose_performance),
         performance_timing_algorithm=(
             "FORCED_APERTURE_PHASE_TIMING_V1" if diagnose_performance else "OFF"
+        ),
+        error_diagnostics_status=(
+            "REQUESTED" if include_error_diagnostics else "NOT_REQUESTED"
         ),
     )
     performance_started = time.perf_counter() if diagnose_performance else None
@@ -811,18 +821,32 @@ def run_forced_aperture_photometry(
         result.calibration_version_id = None
     _timing_add("prepare_calibration", phase_started)
 
-    selected_mag_errors: list[float] = []
-    physical_mag_errors: list[float] = []
-    legacy_mag_errors: list[float] = []
-    physical_to_legacy_ratios: list[float] = []
-    gain_values: list[float] = []
-    read_noise_values: list[float] = []
-    source_poisson_fractions: list[float] = []
-    aperture_background_fractions: list[float] = []
-    background_estimate_fractions: list[float] = []
-    fractional_floor_fractions: list[float] = []
-    scintillation_fractions: list[float] = []
-    scintillation_fractional_sigmas: list[float] = []
+    selected_mag_errors: list[float] | None = [] if include_error_diagnostics else None
+    physical_mag_errors: list[float] | None = [] if include_error_diagnostics else None
+    legacy_mag_errors: list[float] | None = [] if include_error_diagnostics else None
+    physical_to_legacy_ratios: list[float] | None = (
+        [] if include_error_diagnostics else None
+    )
+    gain_values: list[float] | None = [] if include_error_diagnostics else None
+    read_noise_values: list[float] | None = [] if include_error_diagnostics else None
+    source_poisson_fractions: list[float] | None = (
+        [] if include_error_diagnostics else None
+    )
+    aperture_background_fractions: list[float] | None = (
+        [] if include_error_diagnostics else None
+    )
+    background_estimate_fractions: list[float] | None = (
+        [] if include_error_diagnostics else None
+    )
+    fractional_floor_fractions: list[float] | None = (
+        [] if include_error_diagnostics else None
+    )
+    scintillation_fractions: list[float] | None = (
+        [] if include_error_diagnostics else None
+    )
+    scintillation_fractional_sigmas: list[float] | None = (
+        [] if include_error_diagnostics else None
+    )
     frame_diagnostics: list[dict[str, Any]] = []
 
     # Catalog sources repeat on every frame. Keep their resolved archive object IDs
@@ -958,14 +982,19 @@ def run_forced_aperture_photometry(
                     frame.processing_status = FrameStatus.PHOTOMETRY_DONE
                 continue
 
+        phase_started = _timing_start()
         _prefetch_object_identity_cache(
             session,
             catalog_source_ids=(source.catalog_source_id for _link, source in links),
             object_cache=object_cache,
         )
+        # Nested in the current frame and frame_total timers; includes the
+        # client-side query/iteration boundary, not server-only time.
+        _timing_add("object_identity_prefetch", phase_started)
 
         adaptive_detections: list[dict[str, Any]] = []
         if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}:
+            phase_started = _timing_start()
             adaptive_detections_by_frame = _load_detection_rows(
                 session,
                 frame_ids=[frame_id],
@@ -973,12 +1002,15 @@ def run_forced_aperture_photometry(
                 detection_run_id=source_detection_run_id,
             )
             adaptive_detections = adaptive_detections_by_frame.get(frame_id, [])
+            _timing_add("adaptive_detection_load", phase_started)
+        phase_started = _timing_start()
         current_matches = _select_current_gaia_wcs_com_matches(
             session,
             frame_ids=[frame_id],
             source_detection_run_id=source_detection_run_id,
             catalog_match_run_id=catalog_match_run_id,
         )
+        _timing_add("gaia_wcs_com_match_load", phase_started)
         source_ids_by_catalog_source_id = {
             int(source.catalog_source_id): str(source.source_id)
             for _link, source in links
@@ -1003,6 +1035,7 @@ def run_forced_aperture_photometry(
         frame_evidence = {}
         if frame_id in candidate_pair_evidence_by_frame:
             frame_evidence[frame_id] = candidate_pair_evidence_by_frame[frame_id]
+        phase_started = _timing_start()
         center_refinements = build_gaia_wcs_com_refinements(
             {frame_id: [link for link, _source in links]},
             current_matches,
@@ -1018,6 +1051,7 @@ def run_forced_aperture_photometry(
             fwhm_header_unit=fwhm_header_unit,
             policy=centering_policy,
         )
+        _timing_add("gaia_wcs_com_refinement_preparation", phase_started)
 
         try:
             phase_started = _timing_start()
@@ -1076,6 +1110,7 @@ def run_forced_aperture_photometry(
         empirical_psf_field = None
         adaptive_frame_fallback_reason: str | None = None
         if photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}:
+            phase_started = _timing_start()
             psf_refs = _build_psf_references(
                 data,
                 adaptive_detections,
@@ -1114,8 +1149,10 @@ def run_forced_aperture_photometry(
                             reason="spatial_psf_model_unavailable_fallback_disabled",
                         )
                         continue
+            _timing_add("adaptive_psf_reference_field_build", phase_started)
 
         if photometry_estimator == "empirical_psf":
+            phase_started = _timing_start()
             empirical_psf_field = build_empirical_psf_field(
                 data,
                 adaptive_detections,
@@ -1144,19 +1181,34 @@ def run_forced_aperture_photometry(
                         reason="empirical_psf_model_unavailable_fallback_disabled",
                     )
                     continue
+            _timing_add("empirical_psf_field_build", phase_started)
 
-        frame_selected_errors: list[float] = []
-        frame_physical_errors: list[float] = []
-        frame_legacy_errors: list[float] = []
-        frame_ratios: list[float] = []
-        frame_source_fractions: list[float] = []
-        frame_aperture_fractions: list[float] = []
-        frame_estimate_fractions: list[float] = []
-        frame_floor_fractions: list[float] = []
-        frame_scintillation_fractions: list[float] = []
-        frame_scintillation_sigmas: list[float] = []
-        frame_background_sources: list[str] = []
-        frame_scintillation_available: list[bool] = []
+        frame_selected_errors: list[float] | None = [] if include_error_diagnostics else None
+        frame_physical_errors: list[float] | None = [] if include_error_diagnostics else None
+        frame_legacy_errors: list[float] | None = [] if include_error_diagnostics else None
+        frame_ratios: list[float] | None = [] if include_error_diagnostics else None
+        frame_source_fractions: list[float] | None = (
+            [] if include_error_diagnostics else None
+        )
+        frame_aperture_fractions: list[float] | None = (
+            [] if include_error_diagnostics else None
+        )
+        frame_estimate_fractions: list[float] | None = (
+            [] if include_error_diagnostics else None
+        )
+        frame_floor_fractions: list[float] | None = (
+            [] if include_error_diagnostics else None
+        )
+        frame_scintillation_fractions: list[float] | None = (
+            [] if include_error_diagnostics else None
+        )
+        frame_scintillation_sigmas: list[float] | None = (
+            [] if include_error_diagnostics else None
+        )
+        frame_background_sources: list[str] | None = (
+            [] if include_error_diagnostics else None
+        )
+        frame_has_scintillation = False
 
         rows = []
         frame_object_identity_sec = 0.0
@@ -1442,8 +1494,9 @@ def run_forced_aperture_photometry(
                 # Persisted diagnostics historically weight detector parameters
                 # by measurement rows, not by frames. Keep the in-memory fresh-
                 # generation path numerically equivalent so no DB readback is needed.
-                gain_values.append(float(resolved_gain))
-                read_noise_values.append(float(resolved_read_noise))
+                if include_error_diagnostics:
+                    gain_values.append(float(resolved_gain))
+                    read_noise_values.append(float(resolved_read_noise))
                 budget = measurement.error_budget or {}
                 selected_err = _finite_float(budget.get("selected_mag_err"))
                 physical_err = _finite_float(budget.get("physical_mag_err"))
@@ -1463,37 +1516,47 @@ def run_forced_aperture_photometry(
                 scintillation_available = bool(budget.get("scintillation_available"))
                 if selected_err is not None:
                     result.measurements_with_selected_error += 1
-                    selected_mag_errors.append(selected_err)
-                    frame_selected_errors.append(selected_err)
+                    if include_error_diagnostics:
+                        selected_mag_errors.append(selected_err)
+                        frame_selected_errors.append(selected_err)
                 if physical_err is not None:
                     result.measurements_with_physical_error += 1
-                    physical_mag_errors.append(physical_err)
-                    frame_physical_errors.append(physical_err)
+                    if include_error_diagnostics:
+                        physical_mag_errors.append(physical_err)
+                        frame_physical_errors.append(physical_err)
                 if legacy_err is not None:
                     result.measurements_with_legacy_comparison += 1
-                    legacy_mag_errors.append(legacy_err)
-                    frame_legacy_errors.append(legacy_err)
+                    if include_error_diagnostics:
+                        legacy_mag_errors.append(legacy_err)
+                        frame_legacy_errors.append(legacy_err)
                 if ratio is not None:
-                    physical_to_legacy_ratios.append(ratio)
-                    frame_ratios.append(ratio)
+                    if include_error_diagnostics:
+                        physical_to_legacy_ratios.append(ratio)
+                        frame_ratios.append(ratio)
                 if source_fraction is not None:
-                    source_poisson_fractions.append(source_fraction)
-                    frame_source_fractions.append(source_fraction)
+                    if include_error_diagnostics:
+                        source_poisson_fractions.append(source_fraction)
+                        frame_source_fractions.append(source_fraction)
                 if aperture_fraction is not None:
-                    aperture_background_fractions.append(aperture_fraction)
-                    frame_aperture_fractions.append(aperture_fraction)
+                    if include_error_diagnostics:
+                        aperture_background_fractions.append(aperture_fraction)
+                        frame_aperture_fractions.append(aperture_fraction)
                 if estimate_fraction is not None:
-                    background_estimate_fractions.append(estimate_fraction)
-                    frame_estimate_fractions.append(estimate_fraction)
+                    if include_error_diagnostics:
+                        background_estimate_fractions.append(estimate_fraction)
+                        frame_estimate_fractions.append(estimate_fraction)
                 if floor_fraction is not None:
-                    fractional_floor_fractions.append(floor_fraction)
-                    frame_floor_fractions.append(floor_fraction)
+                    if include_error_diagnostics:
+                        fractional_floor_fractions.append(floor_fraction)
+                        frame_floor_fractions.append(floor_fraction)
                 if scintillation_fraction is not None:
-                    scintillation_fractions.append(scintillation_fraction)
-                    frame_scintillation_fractions.append(scintillation_fraction)
+                    if include_error_diagnostics:
+                        scintillation_fractions.append(scintillation_fraction)
+                        frame_scintillation_fractions.append(scintillation_fraction)
                 if scintillation_sigma is not None:
-                    scintillation_fractional_sigmas.append(scintillation_sigma)
-                    frame_scintillation_sigmas.append(scintillation_sigma)
+                    if include_error_diagnostics:
+                        scintillation_fractional_sigmas.append(scintillation_sigma)
+                        frame_scintillation_sigmas.append(scintillation_sigma)
                 if bool(budget.get("gain_fallback_used")):
                     result.measurements_gain_fallback += 1
                 if bool(budget.get("read_noise_fallback_used")):
@@ -1504,8 +1567,11 @@ def run_forced_aperture_photometry(
                     result.measurements_background_detector_prediction += 1
                 if scintillation_available:
                     result.measurements_scintillation_available += 1
-                frame_background_sources.append(background_source)
-                frame_scintillation_available.append(scintillation_available)
+                if include_error_diagnostics:
+                    frame_background_sources.append(background_source)
+                frame_has_scintillation = (
+                    frame_has_scintillation or scintillation_available
+                )
                 if dry_run or object_id is None:
                     continue
                 psf_residual_dx = _finite_float(
@@ -1637,39 +1703,66 @@ def run_forced_aperture_photometry(
                 result.inserted_or_updated += len(rows)
             _frame_timing_add("stage_rows", _timing_add("stage_rows", phase_started))
 
-        if any(frame_scintillation_available):
+        if frame_has_scintillation:
             result.frames_scintillation_available += 1
 
         phase_started = _timing_start()
-        frame_diagnostics.append(
-            {
-                "frame_id": int(frame.frame_id),
-                "gain_e_per_adu": float(resolved_gain),
-                "gain_source": gain_source,
-                "gain_fallback_used": bool(gain_fallback),
-                "read_noise_e": float(resolved_read_noise),
-                "read_noise_source": read_noise_source,
-                "read_noise_fallback_used": bool(read_noise_fallback),
-                "n_measurements": len(frame_selected_errors),
-                "selected_mag_err_median": _percentile_or_none(frame_selected_errors, 50),
-                "physical_mag_err_median": _percentile_or_none(frame_physical_errors, 50),
-                "legacy_mag_err_median": _percentile_or_none(frame_legacy_errors, 50),
-                "physical_to_legacy_mag_err_ratio_median": _percentile_or_none(frame_ratios, 50),
-                "physical_to_legacy_mag_err_ratio_p10": _percentile_or_none(frame_ratios, 10),
-                "physical_to_legacy_mag_err_ratio_p90": _percentile_or_none(frame_ratios, 90),
-                "source_poisson_fraction_median": _percentile_or_none(frame_source_fractions, 50),
-                "aperture_background_fraction_median": _percentile_or_none(frame_aperture_fractions, 50),
-                "background_estimate_fraction_median": _percentile_or_none(frame_estimate_fractions, 50),
-                "fractional_floor_fraction_median": _percentile_or_none(frame_floor_fractions, 50),
-                "scintillation_fraction_median": _percentile_or_none(frame_scintillation_fractions, 50),
-                "scintillation_fractional_sigma_median": _percentile_or_none(frame_scintillation_sigmas, 50),
-                "background_variance_source": _mode_or_none(frame_background_sources),
-                "background_empirical_fraction": _fraction_equal(
-                    frame_background_sources, "empirical_annulus"
-                ),
-                "scintillation_available": any(frame_scintillation_available),
-            }
-        )
+        if include_error_diagnostics:
+            frame_diagnostics.append(
+                {
+                    "frame_id": int(frame.frame_id),
+                    "gain_e_per_adu": float(resolved_gain),
+                    "gain_source": gain_source,
+                    "gain_fallback_used": bool(gain_fallback),
+                    "read_noise_e": float(resolved_read_noise),
+                    "read_noise_source": read_noise_source,
+                    "read_noise_fallback_used": bool(read_noise_fallback),
+                    "n_measurements": len(frame_selected_errors),
+                    "selected_mag_err_median": _percentile_or_none(
+                        frame_selected_errors, 50
+                    ),
+                    "physical_mag_err_median": _percentile_or_none(
+                        frame_physical_errors, 50
+                    ),
+                    "legacy_mag_err_median": _percentile_or_none(
+                        frame_legacy_errors, 50
+                    ),
+                    "physical_to_legacy_mag_err_ratio_median": _percentile_or_none(
+                        frame_ratios, 50
+                    ),
+                    "physical_to_legacy_mag_err_ratio_p10": _percentile_or_none(
+                        frame_ratios, 10
+                    ),
+                    "physical_to_legacy_mag_err_ratio_p90": _percentile_or_none(
+                        frame_ratios, 90
+                    ),
+                    "source_poisson_fraction_median": _percentile_or_none(
+                        frame_source_fractions, 50
+                    ),
+                    "aperture_background_fraction_median": _percentile_or_none(
+                        frame_aperture_fractions, 50
+                    ),
+                    "background_estimate_fraction_median": _percentile_or_none(
+                        frame_estimate_fractions, 50
+                    ),
+                    "fractional_floor_fraction_median": _percentile_or_none(
+                        frame_floor_fractions, 50
+                    ),
+                    "scintillation_fraction_median": _percentile_or_none(
+                        frame_scintillation_fractions, 50
+                    ),
+                    "scintillation_fractional_sigma_median": _percentile_or_none(
+                        frame_scintillation_sigmas, 50
+                    ),
+                    "background_variance_source": _mode_or_none(
+                        frame_background_sources
+                    ),
+                    "background_empirical_fraction": _fraction_equal(
+                        frame_background_sources, "empirical_annulus"
+                    ),
+                    "scintillation_available": frame_has_scintillation,
+                }
+            )
 
         if update_processing_status and not dry_run:
             frame.processing_status = FrameStatus.PHOTOMETRY_DONE
@@ -1693,6 +1786,14 @@ def run_forced_aperture_photometry(
     if direct_copy_writer is not None:
         result.direct_copy_rows = int(direct_copy_writer.rows_written)
         result.direct_copy_batches = int(direct_copy_writer.copy_batches)
+        result.direct_copy_serialization_sec = float(
+            getattr(direct_copy_writer, "serialization_sec", 0.0)
+        )
+        result.direct_copy_boundary_sec = float(
+            getattr(direct_copy_writer, "copy_boundary_sec", 0.0)
+        )
+        # Preserve the historical total field: preparation/serialization plus
+        # the client/driver COPY boundary, never a server-only claim.
         result.direct_copy_sec = float(direct_copy_writer.copy_sec)
         result.insert_batches = int(direct_copy_writer.copy_batches)
     elif copy_stage is not None:
@@ -1715,7 +1816,8 @@ def run_forced_aperture_photometry(
     # second 50k-row JSONB readback in that common pipeline path. Legacy/partial
     # targets still reload persisted diagnostics to preserve historical semantics.
     if (
-        not dry_run
+        include_error_diagnostics
+        and not dry_run
         and result.calibration_version_id is not None
         and result.preexisting_measurements > 0
     ):
@@ -1765,40 +1867,41 @@ def run_forced_aperture_photometry(
         _timing_add("reload_persisted_diagnostics", phase_started)
 
     phase_started = _timing_start()
-    result.gain_e_per_adu_median = _percentile_or_none(gain_values, 50)
-    result.read_noise_e_median = _percentile_or_none(read_noise_values, 50)
-    result.selected_mag_err_median = _percentile_or_none(selected_mag_errors, 50)
-    result.physical_mag_err_median = _percentile_or_none(physical_mag_errors, 50)
-    result.legacy_mag_err_median = _percentile_or_none(legacy_mag_errors, 50)
-    result.physical_to_legacy_mag_err_ratio_median = _percentile_or_none(
-        physical_to_legacy_ratios, 50
-    )
-    result.physical_to_legacy_mag_err_ratio_p10 = _percentile_or_none(
-        physical_to_legacy_ratios, 10
-    )
-    result.physical_to_legacy_mag_err_ratio_p90 = _percentile_or_none(
-        physical_to_legacy_ratios, 90
-    )
-    result.source_poisson_fraction_median = _percentile_or_none(
-        source_poisson_fractions, 50
-    )
-    result.aperture_background_fraction_median = _percentile_or_none(
-        aperture_background_fractions, 50
-    )
-    result.background_estimate_fraction_median = _percentile_or_none(
-        background_estimate_fractions, 50
-    )
-    result.fractional_floor_fraction_median = _percentile_or_none(
-        fractional_floor_fractions, 50
-    )
-    result.scintillation_fraction_median = _percentile_or_none(
-        scintillation_fractions, 50
-    )
-    result.scintillation_fractional_sigma_median = _percentile_or_none(
-        scintillation_fractional_sigmas, 50
-    )
+    if include_error_diagnostics:
+        result.gain_e_per_adu_median = _percentile_or_none(gain_values, 50)
+        result.read_noise_e_median = _percentile_or_none(read_noise_values, 50)
+        result.selected_mag_err_median = _percentile_or_none(selected_mag_errors, 50)
+        result.physical_mag_err_median = _percentile_or_none(physical_mag_errors, 50)
+        result.legacy_mag_err_median = _percentile_or_none(legacy_mag_errors, 50)
+        result.physical_to_legacy_mag_err_ratio_median = _percentile_or_none(
+            physical_to_legacy_ratios, 50
+        )
+        result.physical_to_legacy_mag_err_ratio_p10 = _percentile_or_none(
+            physical_to_legacy_ratios, 10
+        )
+        result.physical_to_legacy_mag_err_ratio_p90 = _percentile_or_none(
+            physical_to_legacy_ratios, 90
+        )
+        result.source_poisson_fraction_median = _percentile_or_none(
+            source_poisson_fractions, 50
+        )
+        result.aperture_background_fraction_median = _percentile_or_none(
+            aperture_background_fractions, 50
+        )
+        result.background_estimate_fraction_median = _percentile_or_none(
+            background_estimate_fractions, 50
+        )
+        result.fractional_floor_fraction_median = _percentile_or_none(
+            fractional_floor_fractions, 50
+        )
+        result.scintillation_fraction_median = _percentile_or_none(
+            scintillation_fractions, 50
+        )
+        result.scintillation_fractional_sigma_median = _percentile_or_none(
+            scintillation_fractional_sigmas, 50
+        )
     _timing_add("final_statistics", phase_started)
-    if diagnostics_out_dir is not None:
+    if include_error_diagnostics and diagnostics_out_dir is not None:
         phase_started = _timing_start()
         _write_error_model_diagnostics(
             result=result,
@@ -1823,6 +1926,12 @@ def run_forced_aperture_photometry(
     if diagnose_performance:
         timing_totals["postgres_copy_staging"] = float(result.staging_copy_sec)
         timing_totals["postgres_insert_select"] = float(result.insert_select_sec)
+        timing_totals["postgres_direct_copy_serialization"] = float(
+            result.direct_copy_serialization_sec
+        )
+        timing_totals["postgres_direct_copy_boundary"] = float(
+            result.direct_copy_boundary_sec
+        )
         timing_totals["postgres_direct_copy"] = float(result.direct_copy_sec)
         timing_totals["postgres_write_finalize"] = float(result.write_finalize_sec)
         if performance_started is not None:

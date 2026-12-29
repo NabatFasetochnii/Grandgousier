@@ -6,7 +6,8 @@ import math
 import re
 import time
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, field, is_dataclass
+from copy import copy
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -286,6 +287,7 @@ class FieldPipelineConfig:
     mag_key: str = "G"
     run_pre_photometry_qc: bool = True
     exclude_bad_pre_qc_frames: bool = False
+    pre_qc_detailed_percentiles: bool = True
     pre_qc_max_local_maxima: int | None = 5000
     pre_qc_max_bright_fraction: float | None = 0.08
     pre_qc_max_saturated_fraction: float | None = 0.001
@@ -324,6 +326,7 @@ class FieldPipelineConfig:
     aperture_correction_max_abs_total_correction: float = 0.75
     aperture_correction_min_good_frame_fraction: float = 0.8
     aperture_correction_max_global_median_residual_mad: float | None = 0.05
+    aperture_correction_context_diagnostics: bool = True
     aperture_zp_min_ref_stars_per_frame: int = 30
     aperture_zp_max_mag_err: float | None = 0.08
     aperture_zp_clip_sigma: float = 3.0
@@ -1349,6 +1352,27 @@ def _run_field_pipeline(
             object_qc_support_cache.popitem(last=False)
         return snapshot
 
+    def _release_pre_qc_detection_seeds() -> None:
+        """Release only the runner-owned transient pre-QC seed mapping."""
+
+        nonlocal pre_qc_detection_seeds
+        pre_qc_detection_seeds.clear()
+        pre_qc_detection_seeds = {}
+
+    def _release_candidate_pair_evidence() -> None:
+        """Release runner-owned COM evidence after its final consumer."""
+
+        nonlocal candidate_pair_evidence_by_frame
+        candidate_pair_evidence_by_frame.clear()
+        candidate_pair_evidence_by_frame = {}
+
+    def _release_aperture_zp_seeds() -> None:
+        """Release runner-owned aperture-ZP seed tuples after their final consumer."""
+
+        nonlocal aperture_zp_downstream_seed_rows, aperture_zp_analysis_base_seed_rows
+        aperture_zp_downstream_seed_rows = None
+        aperture_zp_analysis_base_seed_rows = None
+
     def _compute_object_qc_for(calibration_name: str):
         analysis_snapshot = _analysis_snapshot_for(calibration_name)
         support_snapshot = _object_qc_support_for(analysis_snapshot)
@@ -1514,6 +1538,7 @@ def _run_field_pipeline(
                     max_saturated_fraction=config.pre_qc_max_saturated_fraction,
                     dry_run=config.dry_run,
                     capture_detection_seeds=(not config.skip_detection or config.photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}),
+                    detailed_percentiles=config.pre_qc_detailed_percentiles,
                 )
                 pre_qc_detection_seeds = dict(res.detection_seeds)
                 payload = res.summary()
@@ -1565,6 +1590,7 @@ def _run_field_pipeline(
                     "reason": "all selected frames were rejected by pre-photometry QC",
                 },
             )
+            _release_pre_qc_detection_seeds()
 
         if (
             not stop_due_to_no_usable_frames
@@ -1600,26 +1626,29 @@ def _run_field_pipeline(
         if not stop_due_to_no_usable_frames and (not config.skip_detection or config.photometry_estimator in {"adaptive_ellipse", "spatial_psf", "empirical_psf"}):
             def _detect_sources_step():
                 nonlocal source_detection_run_id
-                detection_result = detect_sources_in_frames(
-                    session,
-                    instrument_unit_id=config.instrument_unit_id,
-                    frame_ids=(
-                        _frame_ids_for_step(selected_frame_ids)
-                        if selected_frame_ids
-                        else None
-                    ),
-                    threshold_sigma=config.detection_threshold_sigma,
-                    max_sources_per_frame=config.detection_max_sources_per_frame,
-                    min_separation_pix=config.detection_min_separation_pix,
-                    aperture_radius_pix=config.aperture_radius_pix,
-                    annulus_inner_pix=config.annulus_inner_pix,
-                    annulus_outer_pix=config.annulus_outer_pix,
-                    replace_existing=config.replace_detections,
-                    dry_run=config.dry_run,
-                    insert_batch_size=config.bulk_insert_batch_size,
-                    pre_qc_detection_seeds=pre_qc_detection_seeds or None,
-                    pipeline_run_id=pipeline_run_id,
-                )
+                try:
+                    detection_result = detect_sources_in_frames(
+                        session,
+                        instrument_unit_id=config.instrument_unit_id,
+                        frame_ids=(
+                            _frame_ids_for_step(selected_frame_ids)
+                            if selected_frame_ids
+                            else None
+                        ),
+                        threshold_sigma=config.detection_threshold_sigma,
+                        max_sources_per_frame=config.detection_max_sources_per_frame,
+                        min_separation_pix=config.detection_min_separation_pix,
+                        aperture_radius_pix=config.aperture_radius_pix,
+                        annulus_inner_pix=config.annulus_inner_pix,
+                        annulus_outer_pix=config.annulus_outer_pix,
+                        replace_existing=config.replace_detections,
+                        dry_run=config.dry_run,
+                        insert_batch_size=config.bulk_insert_batch_size,
+                        pre_qc_detection_seeds=pre_qc_detection_seeds or None,
+                        pipeline_run_id=pipeline_run_id,
+                    )
+                finally:
+                    _release_pre_qc_detection_seeds()
                 source_detection_run_id = getattr(
                     detection_result, "detection_run_id", None
                 )
@@ -1629,6 +1658,8 @@ def _run_field_pipeline(
                 "detect_sources",
                 _detect_sources_step,
             )
+        else:
+            _release_pre_qc_detection_seeds()
 
         selected_canonical_catalog_source_ids: list[int] = []
         forced_target_catalog_source_ids: list[int] = []
@@ -1807,12 +1838,15 @@ def _run_field_pipeline(
                 candidate_pair_evidence_by_frame = dict(
                     getattr(match_result, "candidate_pair_evidence_by_frame", {}) or {}
                 )
-                if hasattr(match_result, "candidate_pair_evidence_by_frame"):
-                    # Keep the candidate graph transient and out of stored step summaries.
-                    match_result.candidate_pair_evidence_by_frame = {}
-                return match_result
+                # Keep the candidate graph transient and out of stored step
+                # summaries without mutating the result object supplied by the
+                # matching operation. The runner-owned copy is consumed by COM
+                # below; the caller-owned result keeps its evidence intact.
+                return _without_candidate_pair_evidence(match_result)
 
             add_step("match_detections_to_catalog", _match_detections_step)
+            if config.skip_forced_photometry:
+                _release_candidate_pair_evidence()
 
         if not stop_due_to_no_usable_frames and config.enable_psf_field_diagnostics:
             def _psf_field_diagnostics_step() -> dict[str, Any]:
@@ -1850,7 +1884,7 @@ def _run_field_pipeline(
         if not stop_due_to_no_usable_frames and not config.skip_forced_photometry:
             def _forced_photometry_step():
                 diagnostics_dir = None
-                if config.out_dir:
+                if config.out_dir and config.forced_photometry_diagnostics:
                     diagnostics_dir = Path(config.out_dir) / "random_error_model"
                 res = run_forced_aperture_photometry(
                     session,
@@ -1914,6 +1948,7 @@ def _run_field_pipeline(
                     site_altitude_m=config.photometry_site_altitude_m,
                     diagnostics_out_dir=diagnostics_dir,
                     diagnose_performance=config.forced_photometry_diagnostics,
+                    include_error_diagnostics=config.forced_photometry_diagnostics,
                     immutable_generation=bool(config.record_run and not config.dry_run),
                     field_id=field_id,
                     series_id=series_id,
@@ -1948,6 +1983,7 @@ def _run_field_pipeline(
                 return res
 
             add_step("run_forced_photometry", _forced_photometry_step)
+            _release_candidate_pair_evidence()
 
         if not stop_due_to_no_usable_frames and not config.skip_aperture_correction:
             def _aperture_correction_step() -> dict[str, Any]:
@@ -1986,6 +2022,7 @@ def _run_field_pipeline(
                     materialize_measurements=False,
                     immutable_generation=bool(config.record_run and not config.dry_run),
                     diagnose_performance=config.calibration_performance_diagnostics,
+                    include_context_diagnostics=config.aperture_correction_context_diagnostics,
                 )
                 aperture_correction_activated = bool(res.quality_gate_passed)
                 if aperture_correction_activated:
@@ -2388,6 +2425,14 @@ def _run_field_pipeline(
                 return calibration_result
 
             add_step("ensemble_calibrate", _ensemble_step)
+            if not (
+                config.exclude_candidates_from_ensemble
+                and not config.skip_ensemble
+                and not config.skip_object_qc
+                and not config.skip_field_report
+                and candidate_ensemble_iteration_limit >= 2
+            ):
+                _release_aperture_zp_seeds()
 
         if not stop_due_to_no_usable_frames and not config.skip_object_qc:
             add_step(
@@ -2925,6 +2970,7 @@ def _run_field_pipeline(
                 }
 
             add_step("candidate_ensemble_convergence", _candidate_ensemble_convergence_step)
+            _release_aperture_zp_seeds()
 
         if not stop_due_to_no_usable_frames and color_calibration_enabled_effective:
             _validate_color_calibration_config(config)
@@ -3271,6 +3317,9 @@ def _run_field_pipeline(
 
     except Exception as exc:
         result.status = getattr(exc, "status", "FAILED")
+        _release_pre_qc_detection_seeds()
+        _release_candidate_pair_evidence()
+        _release_aperture_zp_seeds()
         # Also recover failures raised outside add_step(), so logging the
         # original exception never degrades into PendingRollbackError.
         if not pre_qc_exclusion_zero_write_dry_run:
@@ -3835,6 +3884,21 @@ def _result_to_dict(value: Any) -> dict[str, Any]:
     if is_dataclass(value):
         return _to_jsonable(asdict(value))
     return _to_jsonable({"value": str(value)})
+
+
+def _without_candidate_pair_evidence(value: Any) -> Any:
+    """Return a serialized-result view without mutating caller-owned evidence."""
+
+    if not hasattr(value, "candidate_pair_evidence_by_frame"):
+        return value
+    if is_dataclass(value):
+        return replace(value, candidate_pair_evidence_by_frame={})
+    try:
+        copied = copy(value)
+        copied.candidate_pair_evidence_by_frame = {}
+        return copied
+    except Exception:  # noqa: BLE001 - preserve the original object on copy failure.
+        return value
 
 
 def _candidate_origin_parts(value: Any) -> list[str]:

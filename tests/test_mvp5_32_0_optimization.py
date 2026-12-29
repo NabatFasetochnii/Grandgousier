@@ -38,6 +38,48 @@ def test_frame_pre_qc_records_detection_cap_before_detection_save_limit():
     assert qc["severity"] in {"WARNING", "BAD"}
 
 
+def test_frame_pre_qc_can_skip_detailed_percentiles_without_changing_qc_semantics(
+    monkeypatch,
+):
+    rng = np.random.default_rng(456)
+    data = rng.normal(1000.0, 3.0, size=(80, 80))
+    data[20, 20] = 1200.0
+
+    common = dict(
+        threshold_sigma=5.0,
+        detection_cap=2000,
+        max_local_maxima=5000,
+        max_bright_fraction=0.5,
+        max_saturated_fraction=None,
+        min_finite_fraction=0.95,
+    )
+    detailed = analyze_frame_image(data, **common)
+    detailed_seeded = analyze_frame_image(
+        data, capture_detection_seed=True, **common
+    )
+    percentile_keys = {"p01", "p05", "p95", "p99", "p999"}
+    assert percentile_keys <= detailed.keys()
+
+    def unexpected_percentile(*_args, **_kwargs):
+        pytest.fail("percentiles must not be computed when detailed output is disabled")
+
+    monkeypatch.setattr(np, "nanpercentile", unexpected_percentile)
+    compact = analyze_frame_image(
+        data,
+        capture_detection_seed=True,
+        detailed_percentiles=False,
+        **common,
+    )
+
+    assert percentile_keys.isdisjoint(compact)
+    assert compact["_detection_seed"] == detailed_seeded["_detection_seed"]
+    assert compact == {
+        key: value
+        for key, value in detailed_seeded.items()
+        if key not in percentile_keys
+    }
+
+
 def test_pre_qc_excess_detection_limit_scales_only_for_large_detectors():
     assert _effective_max_local_maxima(5000, n_pix=1024 * 1024) == 5000
     assert _effective_max_local_maxima(5000, n_pix=2048 * 2048) == 5000

@@ -186,6 +186,12 @@ class PostgresMeasurementDirectCopyWriter:
     session: Session
     rows_written: int = 0
     copy_batches: int = 0
+    # Keep the historical ``copy_sec`` contract as the total client-side
+    # preparation plus driver COPY-path elapsed time. The two component timers
+    # are additional diagnostics; neither is an isolated PostgreSQL-server
+    # duration.
+    serialization_sec: float = 0.0
+    copy_boundary_sec: float = 0.0
     copy_sec: float = 0.0
     validated_calibration_version_ids: set[int] = field(default_factory=set)
 
@@ -214,17 +220,25 @@ class PostgresMeasurementDirectCopyWriter:
             self.session, rows, already_validated=self.validated_calibration_version_ids
         )
         self.validated_calibration_version_ids.update(validated)
-        started = time.perf_counter()
+        serialization_started = time.perf_counter()
+        copy_rows = [measurement_copy_tuple(row) for row in rows]
+        serialization_elapsed = float(time.perf_counter() - serialization_started)
+        self.serialization_sec += serialization_elapsed
+        copy_boundary_started = time.perf_counter()
         cursor = self._driver_connection.cursor()
         try:
             with cursor.copy(
                 f"COPY measurements ({self._columns_sql}) FROM STDIN"
             ) as copy:
-                for row in rows:
-                    copy.write_row(measurement_copy_tuple(row))
+                for row in copy_rows:
+                    copy.write_row(row)
         finally:
             cursor.close()
-        self.copy_sec += float(time.perf_counter() - started)
+        copy_boundary_elapsed = float(time.perf_counter() - copy_boundary_started)
+        self.copy_boundary_sec += copy_boundary_elapsed
+        # ``copy_sec`` deliberately remains the legacy total rather than the
+        # narrower COPY boundary timer.
+        self.copy_sec += serialization_elapsed + copy_boundary_elapsed
         self.rows_written += len(rows)
         self.copy_batches += 1
 

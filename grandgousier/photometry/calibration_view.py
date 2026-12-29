@@ -3,14 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from grandgousier.calibration.reconstruction import (
     _RECONSTRUCTED_FIELDS,
     reconstruct_calibration_measurement_states,
 )
-from grandgousier.db.models import CalibrationVersion, Measurement, SciencePhotometry
+from grandgousier.db.models import CalibrationVersion, Frame, Measurement, SciencePhotometry
 from grandgousier.photometry.science_photometry import (
     SCIENCE_SCALAR_COLUMNS,
     complete_science_calibration_ids,
@@ -142,6 +142,52 @@ def load_calibration_photometry_view(
         source="RECONSTRUCTED_NORMALIZED",
         rows=rows,
     )
+
+
+def load_calibration_frame_ids(
+    session: Session,
+    *,
+    calibration_name: str | None = None,
+    calibration_version_id: int | None = None,
+    frame_ids: Iterable[int] | None = None,
+    instrument_unit_id: int | None = None,
+) -> list[int]:
+    """Return the physical frame scope without materializing photometry rows.
+
+    Derived 0.7 calibrations retain their BASE measurement identity and frame
+    scope through normalized terms, so the frame IDs can be discovered from the
+    chain's BASE product before loading one bounded frame view at a time.
+    """
+
+    cv = _resolve_cv(
+        session,
+        calibration_name=calibration_name,
+        calibration_version_id=calibration_version_id,
+    )
+    from grandgousier.calibration.reconstruction import _chain_from_base
+
+    chain = _chain_from_base(session, cv)
+    if not chain:
+        return []
+    base_cv = chain[0]
+    stmt = (
+        select(Measurement.frame_id)
+        .join(Frame, Frame.frame_id == Measurement.frame_id)
+        .where(
+            Measurement.calibration_version_id == int(base_cv.calibration_version_id)
+        )
+    )
+    normalized_frame_ids = sorted({int(value) for value in (frame_ids or [])})
+    if normalized_frame_ids:
+        stmt = stmt.where(Measurement.frame_id.in_(normalized_frame_ids))
+    if instrument_unit_id is not None:
+        stmt = stmt.where(Frame.instrument_unit_id == int(instrument_unit_id))
+    return [
+        int(value)
+        for value in session.scalars(
+            stmt.distinct().order_by(Measurement.frame_id)
+        ).all()
+    ]
 
 
 def _resolve_cv(

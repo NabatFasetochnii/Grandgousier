@@ -447,6 +447,7 @@ def process_archive_path(
     aperture_correction_max_abs_spatial_deviation: float = 0.15,
     aperture_correction_max_abs_total_correction: float = 0.75,
     aperture_correction_min_good_frame_fraction: float = 0.8,
+    aperture_correction_context_diagnostics: bool = True,
     skip_aperture_correction: bool = False,
     bulk_insert_batch_size: int = 1000,
     make_light_curve_summary: bool = True,
@@ -512,6 +513,7 @@ def process_archive_path(
     field_report_low_amplitude_min_mad_over_mag_err: float | None = 2.0,
     field_report_low_amplitude_min_robust_peak_to_peak: float | None = 0.08,
     exclude_bad_pre_qc_frames: bool = False,
+    pre_qc_detailed_percentiles: bool = True,
     working_catalog_mag_limit: float | None = 19.0,
     max_working_sources_per_frame: int | None = 2000,
     catalog_edge_margin_pix: float = 20.0,
@@ -598,6 +600,8 @@ def process_archive_path(
         make_light_curve_summary = False
         enable_spatial_ensemble = False
         random_error_model = PHYSICAL_APERTURE_ERROR_MODEL
+        aperture_correction_context_diagnostics = False
+        pre_qc_detailed_percentiles = False
 
     validate_target_coordinates(target_ra_deg, target_dec_deg)
     automatic_gaia_catalog = catalog_name is None
@@ -1323,6 +1327,7 @@ def process_archive_path(
                     aperture_correction_max_abs_total_correction
                 ),
                 aperture_correction_min_good_frame_fraction=aperture_correction_min_good_frame_fraction,
+                aperture_correction_context_diagnostics=aperture_correction_context_diagnostics,
                 skip_aperture_correction=skip_aperture_correction,
                 bulk_insert_batch_size=bulk_insert_batch_size,
                 skip_detection=not (automatic_gaia_catalog or source_detection_requested),
@@ -1374,6 +1379,7 @@ def process_archive_path(
                 spatial_ensemble_max_abs_spatial_deviation=spatial_ensemble_max_abs_spatial_deviation,
                 spatial_ensemble_min_good_frame_fraction=spatial_ensemble_min_good_frame_fraction,
                 enable_photometric_frame_qc=enable_photometric_frame_qc,
+                pre_qc_detailed_percentiles=pre_qc_detailed_percentiles,
                 enable_color_calibration=bool(
                     enable_color_calibration
                     and color_policy

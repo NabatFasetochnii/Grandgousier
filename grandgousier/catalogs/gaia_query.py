@@ -126,6 +126,7 @@ class GaiaWorkingCatalog:
         "_nearest_neighbor_catalog",
         "_online_field_coverage",
         "_ra_deg",
+        "_source_id_to_index",
         "_source_ids",
         "_spatial_index",
     )
@@ -164,6 +165,9 @@ class GaiaWorkingCatalog:
         source_ids = sorted(rows, key=lambda source_id: (int(source_id), source_id))
         width = max((len(source_id) for source_id in source_ids), default=1)
         self._source_ids = np.asarray(source_ids, dtype=f"<U{width}")
+        self._source_id_to_index = {
+            str(source_id): index for index, source_id in enumerate(source_ids)
+        }
         self._ra_deg = np.asarray([rows[source_id][0] for source_id in source_ids], dtype=np.float64)
         self._dec_deg = np.asarray([rows[source_id][1] for source_id in source_ids], dtype=np.float64)
         self._g_mag = np.asarray([rows[source_id][2] for source_id in source_ids], dtype=np.float64)
@@ -613,14 +617,11 @@ class GaiaWorkingCatalog:
 
         self._ensure_open()
         requested = list(dict.fromkeys(str(source_id) for source_id in source_ids))
-        index_by_id = {
-            str(source_id): index for index, source_id in enumerate(self._source_ids)
-        }
         output: dict[str, float | None] = {source_id: None for source_id in requested}
         valid = [
-            (source_id, index_by_id[source_id])
+            (source_id, self._source_id_to_index[source_id])
             for source_id in requested
-            if source_id in index_by_id
+            if source_id in self._source_id_to_index
         ]
         if len(self._source_ids) < 2 or not valid:
             return output

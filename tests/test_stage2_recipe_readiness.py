@@ -10,8 +10,10 @@ from grandgousier.astrometry.gaia_wcs_com import (
     GAIA_WCS_COM_ALGORITHM,
     GAIA_WCS_COM_POLICY,
 )
+from grandgousier.calibration.aperture_correction import apply_aperture_correction
 from grandgousier.cli import build_parser
 from grandgousier.orchestration.field_archive import _stage2_recipe_kwargs
+from grandgousier.pipeline.runner import FieldPipelineConfig
 from grandgousier.pipeline.recipe_contracts import (
     MISSING_PROVENANCE,
     READY_STAGE2_RECIPE,
@@ -19,6 +21,7 @@ from grandgousier.pipeline.recipe_contracts import (
     RECIPE_MISMATCH,
     assess_stage2_recipe_json,
 )
+from grandgousier.quality.frame_pre_qc import analyze_frame_image
 
 
 def _recipe_json() -> dict:
@@ -140,12 +143,39 @@ def test_photometry_catalog_recipe_is_stage2_ready_and_disables_excluded_callbac
     assert recipe["quality_policy"]["detection_branch_enabled"] is True
     assert recipe["require_detection_support"] is False
     assert recipe["enable_psf_field_diagnostics"] is False
+    assert recipe["aperture_correction_context_diagnostics"] is False
+    assert recipe["pre_qc_detailed_percentiles"] is False
     assert recipe["enable_color_calibration"] is False
     assert recipe["skip_object_qc"] is True
     assert recipe["skip_field_report"] is True
     assert recipe["skip_target_resolution"] is True
     assert recipe["skip_random_error_validation"] is True
     assert recipe["make_light_curve_summary"] is False
+
+
+def test_photometry_catalog_controls_disable_only_optional_diagnostics():
+    recipe = _stage2_recipe_kwargs("photometry_catalog_v1")
+    config = FieldPipelineConfig(
+        catalog_name="gaia_dr3",
+        calibration_prefix="test",
+        aperture_correction_context_diagnostics=recipe[
+            "aperture_correction_context_diagnostics"
+        ],
+        pre_qc_detailed_percentiles=recipe["pre_qc_detailed_percentiles"],
+    )
+
+    assert config.aperture_correction_context_diagnostics is False
+    assert config.pre_qc_detailed_percentiles is False
+    assert signature(auto_process.process_archive_path).parameters[
+        "aperture_correction_context_diagnostics"
+    ].default is True
+    assert signature(auto_process.process_archive_path).parameters[
+        "pre_qc_detailed_percentiles"
+    ].default is True
+    assert signature(apply_aperture_correction).parameters[
+        "include_context_diagnostics"
+    ].default is True
+    assert signature(analyze_frame_image).parameters["detailed_percentiles"].default is True
 
 
 def test_automatic_photometry_catalog_recipe_requires_g20_fetch_limit():

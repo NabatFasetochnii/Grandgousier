@@ -506,6 +506,7 @@ def test_measurement_direct_copy_writer_streams_rows_without_staging() -> None:
 
     assert writer.rows_written == 2
     assert writer.copy_batches == 1
+    assert writer.serialization_sec >= 0.0
     assert writer.copy_sec >= 0.0
     copy_sql = [sql for cursor in cursors for sql in cursor.copy_sql]
     assert len(copy_sql) == 1

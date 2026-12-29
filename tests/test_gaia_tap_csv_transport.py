@@ -864,6 +864,7 @@ def test_gaia_working_catalog_table_input_matches_row_api_with_masks_and_duplica
         "10",
         "9007199254740993",
     ]
+    assert table_catalog._source_id_to_index["9007199254740993"] == 2
     assert table_catalog.ra_deg.tolist() == [3.0, 0.0, 359.0]
     assert table_catalog.g_mag[:2].tolist() == [16.0, 17.0]
     assert np.isnan(table_catalog.g_mag[2])
@@ -918,18 +919,24 @@ def test_gaia_working_catalog_reuses_neighbor_results_until_clear(monkeypatch):
         return original_match(self, *args, **kwargs)
 
     monkeypatch.setattr(gq.SkyCoord, "match_to_catalog_sky", count_matches)
+    source_id_to_index = catalog._source_id_to_index
 
     first = catalog.nearest_neighbor_separations(["1", "2", "1", "missing"])
     second = catalog.nearest_neighbor_separations(["2", "1", "missing"])
 
     assert match_calls == 1
     assert second == first
+    assert catalog._source_id_to_index is source_id_to_index
     third = catalog.nearest_neighbor_separations(["3"])
     assert match_calls == 2
     assert third["3"] is not None
     catalog.clear()
     assert catalog._nearest_neighbor_catalog is None
     assert catalog._nearest_neighbor_cache == {}
+    assert catalog._source_id_to_index == {}
+    assert catalog._source_id_to_index is not source_id_to_index
+    catalog.close()
+    assert catalog._source_id_to_index == {}
 
 
 def test_gaia_working_catalog_nearest_match_is_radius_bounded_and_wrap_safe():

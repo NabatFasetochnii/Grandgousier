@@ -490,7 +490,7 @@ def test_runner_routes_preloaded_analysis_snapshot_to_color_only():
     function = next(
         node
         for node in module_tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "run_field_pipeline"
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_field_pipeline"
     )
     tree = function
     calls: dict[str, list[set[str]]] = {}
