@@ -203,15 +203,30 @@ class _CompactSyntheticSession:
         raise AssertionError("dry-run regression fixture must not commit")
 
 
-def _term(frame_id: int, correction: float = 0.0) -> SimpleNamespace:
+def _term(
+    frame_id: int,
+    correction: float = 0.0,
+    *,
+    accepted: bool = True,
+    model_name: str = "constant",
+) -> SimpleNamespace:
+    details = {"image_width": 100, "image_height": 100}
+    if model_name == "plane":
+        details.update(
+            {
+                "pivot_xnorm": 0.0,
+                "pivot_ynorm": 0.0,
+                "covariance": [[0.0, 0.0, 0.0]] * 3,
+            }
+        )
     return SimpleNamespace(
         frame_id=frame_id,
-        accepted=True,
-        model_name="constant",
+        accepted=accepted,
+        model_name=model_name,
         coefficient_0=correction,
         coefficient_x=0.0,
         coefficient_y=0.0,
-        details={"image_width": 100, "image_height": 100},
+        details=details,
     )
 
 
@@ -289,6 +304,36 @@ def test_aperture_zp_compact_terms_respect_frame_and_instrument_scope(monkeypatc
     assert len(session.term_statements) == 1
     assert len(session.base_statements) == 2
     assert all("frame_id in" in sql for sql in session.term_statements)
+
+
+@pytest.mark.parametrize(
+    ("term", "expected_frame_zp"),
+    [
+        pytest.param(
+            _term(1, correction=0.1, model_name="plane"),
+            1.95,
+            id="accepted-plane",
+        ),
+        pytest.param(
+            _term(1, correction=0.1, accepted=False, model_name="identity"),
+            2.0,
+            id="rejected-identity",
+        ),
+    ],
+)
+def test_aperture_zp_compact_handles_plane_and_rejected_identity_terms(
+    monkeypatch,
+    term,
+    expected_frame_zp,
+):
+    session = _CompactSyntheticSession([1, 2], [term])
+    _install_compact_chain(monkeypatch, session)
+
+    result = _run_compact(session, frame_ids=[1, 2])
+
+    assert result.frames_with_zp == 2
+    assert result.frame_zp_median == pytest.approx(expected_frame_zp)
+    assert result.calibrated == 2
 
 
 def test_aperture_zp_compact_missing_term_keeps_identity_fusion(monkeypatch):
@@ -456,13 +501,18 @@ def test_aperture_zp_timings_accumulate_nested_frame_phases(monkeypatch):
     assert result.timings_sec["function_total"] > result.timings_sec["load_source_measurements"]
 
 
-def _correction_model(*, accepted: bool, coefficient: float = 0.1):
+def _correction_model(
+    *,
+    accepted: bool,
+    coefficient: float = 0.1,
+    selected_model: str = "constant",
+):
     model = aperture_correction._identity_model("synthetic")
     if accepted:
         model.update(
             {
                 "accepted": True,
-                "selected_model": "constant",
+                "selected_model": selected_model,
                 "image_width": 32,
                 "image_height": 32,
                 "coefficients": [coefficient, 0.0, 0.0],
@@ -473,9 +523,208 @@ def _correction_model(*, accepted: bool, coefficient: float = 0.1):
     return model
 
 
-def test_aperture_correction_normalized_only_counts_during_first_frame_pass(
+def _run_synthetic_aperture_writer(
     monkeypatch,
     tmp_path: Path,
+    *,
+    materialize_measurements: bool,
+    selected_model: str = "constant",
+):
+    fits = pytest.importorskip("astropy.io.fits")
+    raw_path = tmp_path / f"writer-{materialize_measurements}.fits"
+    fits.writeto(raw_path, np.ones((32, 32), dtype=float), overwrite=True)
+    frame = SimpleNamespace(
+        frame_id=1,
+        raw_path=str(raw_path),
+        exptime=1.0,
+        saturation_level_adu=None,
+    )
+    source_row = SimpleNamespace(
+        object_id=101,
+        frame_id=1,
+        x=10.0,
+        y=10.0,
+        flux=100.0,
+        flux_err=2.0,
+        mag_inst=10.0,
+        mag_err=0.01,
+        mag_err_random=0.01,
+        mag_err_systematic=None,
+        aperture_radius_pix=3.0,
+        local_background=1.0,
+        local_zp_correction=None,
+        centroid_dx_pix=0.1,
+        centroid_dy_pix=-0.1,
+        flags={},
+    )
+    source_cv = SimpleNamespace(calibration_version_id=7, name="source")
+    target_cv = SimpleNamespace(
+        calibration_version_id=8,
+        parameters={},
+        notes=None,
+    )
+    session_calls: list[str] = []
+    session = SimpleNamespace(
+        scalar=lambda _statement: source_cv,
+        flush=lambda: session_calls.append("flush"),
+        commit=lambda: session_calls.append("commit"),
+    )
+    source_loader_calls: list[tuple[int, ...]] = []
+    normalized_calls: list[dict] = []
+    deleted_calls: list[dict] = []
+    upserted_rows: list[list[dict]] = []
+
+    def load_rows(_session, *, frame_ids, **_kwargs):
+        source_loader_calls.append(tuple(frame_ids))
+        return [source_row], {1: frame}
+
+    monkeypatch.setattr(
+        aperture_correction,
+        "_load_aperture_source_frame_ids",
+        lambda *_args, **_kwargs: [1],
+    )
+    monkeypatch.setattr(aperture_correction, "_load_aperture_source_rows_scalar", load_rows)
+    monkeypatch.setattr(
+        aperture_correction,
+        "_measure_reference_apertures_batch",
+        lambda _data, measurements, **_kwargs: [
+            SimpleNamespace(
+                mag_inst=float(measurement.mag_inst) + 0.1,
+                local_background=0.0,
+                flags={},
+            )
+            for measurement in measurements
+        ],
+    )
+    monkeypatch.setattr(
+        aperture_correction,
+        "fit_aperture_correction_model",
+        lambda _rows, **_kwargs: _correction_model(
+            accepted=True,
+            selected_model=selected_model,
+        ),
+    )
+    monkeypatch.setattr(
+        aperture_correction,
+        "_get_or_create_calibration_version",
+        lambda *_args, **_kwargs: target_cv,
+    )
+    monkeypatch.setattr(
+        aperture_correction,
+        "_delete_existing_target_rows",
+        lambda _session, **kwargs: deleted_calls.append(kwargs) or 1,
+    )
+    monkeypatch.setattr(
+        aperture_correction,
+        "upsert_measurement_rows",
+        lambda _session, rows, **_kwargs: upserted_rows.append(list(rows)) or 1,
+    )
+
+    def replace_iteration(_session, **kwargs):
+        normalized_calls.append(kwargs)
+        return SimpleNamespace(
+            calibration_iteration_id=42,
+            frame_terms=len(kwargs["frame_terms"]),
+            object_terms=0,
+        )
+
+    monkeypatch.setattr(aperture_correction, "replace_calibration_iteration", replace_iteration)
+    result = aperture_correction.apply_aperture_correction(
+        session,
+        source_calibration_name="source",
+        target_calibration_name="target",
+        frame_ids=[1],
+        dry_run=False,
+        materialize_measurements=materialize_measurements,
+        include_context_diagnostics=False,
+        min_good_frame_fraction=0.0,
+    )
+    return (
+        result,
+        normalized_calls,
+        source_loader_calls,
+        deleted_calls,
+        upserted_rows,
+        session_calls,
+    )
+
+
+@pytest.mark.parametrize("materialize_measurements", [False, True])
+@pytest.mark.parametrize("selected_model", ["constant", "plane"])
+def test_aperture_correction_persists_normalized_terms_for_both_output_modes(
+    monkeypatch,
+    tmp_path: Path,
+    materialize_measurements: bool,
+    selected_model: str,
+):
+    (
+        result,
+        normalized_calls,
+        source_loader_calls,
+        deleted_calls,
+        upserted_rows,
+        session_calls,
+    ) = _run_synthetic_aperture_writer(
+        monkeypatch,
+        tmp_path,
+        materialize_measurements=materialize_measurements,
+        selected_model=selected_model,
+    )
+
+    assert source_loader_calls == [(1,)] * (2 if materialize_measurements else 1)
+    assert len(normalized_calls) == 1
+    assert normalized_calls[0]["iteration_kind"] == "APERTURE_CORRECTION"
+    assert [term.frame_id for term in normalized_calls[0]["frame_terms"]] == [1]
+    assert result.normalized_calibration_iteration_id == 42
+    assert result.normalized_frame_terms == 1
+    assert result.normalized_write_status == (
+        "DUAL_WRITTEN" if materialize_measurements else "NORMALIZED_ONLY"
+    )
+    assert bool(deleted_calls) is materialize_measurements
+    assert len(upserted_rows) == (1 if materialize_measurements else 0)
+    assert "commit" in session_calls
+
+
+@pytest.mark.parametrize("selected_model", ["constant", "plane"])
+def test_aperture_writer_terms_feed_compact_aperture_zp_reader(
+    monkeypatch,
+    tmp_path: Path,
+    selected_model: str,
+):
+    result, normalized_calls, *_ = _run_synthetic_aperture_writer(
+        monkeypatch,
+        tmp_path,
+        materialize_measurements=False,
+        selected_model=selected_model,
+    )
+    assert result.normalized_write_status == "NORMALIZED_ONLY"
+    written = normalized_calls[0]["frame_terms"][0]
+    term = SimpleNamespace(
+        frame_id=written.frame_id,
+        accepted=written.accepted,
+        model_name=written.model_name,
+        coefficient_0=written.coefficient_0,
+        coefficient_x=written.coefficient_x,
+        coefficient_y=written.coefficient_y,
+        details=dict(written.details),
+    )
+    session = _CompactSyntheticSession([1], [term])
+    _install_compact_chain(monkeypatch, session)
+
+    zp_result = _run_compact(session, frame_ids=[1])
+
+    assert zp_result.source_read_strategy == "POSTGRESQL_COMPACT_APERTURE_CORRECTION_V3"
+    assert zp_result.normalized_only_fast_path is True
+    assert zp_result.calibrated == 1
+    assert zp_result.frame_zp_median == pytest.approx(1.9)
+    assert term.model_name == selected_model
+
+
+@pytest.mark.parametrize("materialize_measurements", [False, True])
+def test_aperture_correction_dry_run_guards_both_output_modes(
+    monkeypatch,
+    tmp_path: Path,
+    materialize_measurements: bool,
 ):
     fits = pytest.importorskip("astropy.io.fits")
     valid_one = tmp_path / "frame-one.fits"
@@ -616,6 +865,16 @@ def test_aperture_correction_normalized_only_counts_during_first_frame_pass(
         measure,
     )
     monkeypatch.setattr(aperture_correction, "fit_aperture_correction_model", fit)
+    monkeypatch.setattr(
+        aperture_correction,
+        "_get_or_create_calibration_version",
+        lambda *_args, **_kwargs: pytest.fail("dry-run must not create target calibration"),
+    )
+    monkeypatch.setattr(
+        aperture_correction,
+        "replace_calibration_iteration",
+        lambda *_args, **_kwargs: pytest.fail("dry-run must not write normalized terms"),
+    )
 
     result = aperture_correction.apply_aperture_correction(
         session,
@@ -623,12 +882,13 @@ def test_aperture_correction_normalized_only_counts_during_first_frame_pass(
         target_calibration_name="target",
         frame_ids=[1, 2, 3, 4],
         dry_run=True,
-        materialize_measurements=False,
+        materialize_measurements=materialize_measurements,
         include_context_diagnostics=False,
         min_good_frame_fraction=0.0,
     )
 
-    assert source_loader_calls == [(1,), (2,), (3,), (4,)]
+    expected_reads = 2 if materialize_measurements else 1
+    assert source_loader_calls == [(1,), (2,), (3,), (4,)] * expected_reads
     assert fit_calls == 2
     assert result.selected_measurements == 6
     assert result.calibrated == 1

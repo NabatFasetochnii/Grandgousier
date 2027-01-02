@@ -29,6 +29,7 @@ from grandgousier.archive.auto_process import (
 )
 from grandgousier.instruments.base import InstrumentProfile
 from grandgousier.io.archive_indexer import index_archive_paths
+from grandgousier.pipeline import runner as runner_module
 
 
 def test_photometry_catalog_recipe_allows_automatic_gaia_without_registered_catalog(
@@ -96,6 +97,12 @@ class FakeSession:
 
     def flush(self):
         self.flushes += 1
+
+
+class _UnknownPrivatePipelineFailure(Exception):
+    def __init__(self, sentinel: str):
+        self.private_payload = {"private_sentinel": sentinel}
+        super().__init__(sentinel)
 
 
 class _WorkingCatalogPersistenceSession(FakeSession):
@@ -1688,12 +1695,24 @@ def test_auto_gaia_fetches_once_per_field_and_processes_field_major_with_close(m
             _ = catalog.source_ids
 
 
-def test_auto_working_catalog_closes_after_pipeline_failure(monkeypatch, tmp_path):
+@pytest.mark.parametrize("failure_kind", ["known", "unknown"])
+def test_auto_working_catalog_failure_manifest_is_compact_and_safe(
+    monkeypatch,
+    tmp_path,
+    failure_kind,
+):
     series_rows = [_auto_series(1, 10)]
     source_path, gaia_query, _frame_queries, lifecycle, catalog_fields, _cone_calls = (
-        _install_auto_field_harness(monkeypatch, tmp_path, series_rows, {1: [101]})
+        _install_auto_field_harness(
+            monkeypatch,
+            tmp_path,
+            series_rows,
+            {1: [101]},
+            write_manifest=True,
+        )
     )
     created = []
+    sentinel = f"SYNTHETIC_{failure_kind.upper()}_PRIVATE_FAILURE"
 
     async def fake_fetch(cones, **kwargs):
         catalog = gaia_query.GaiaWorkingCatalog(
@@ -1705,6 +1724,25 @@ def test_auto_working_catalog_closes_after_pipeline_failure(monkeypatch, tmp_pat
 
     monkeypatch.setattr(gaia_query, "fetch_gaia_working_catalog", fake_fetch)
     session = _WorkingCatalogPersistenceSession()
+    if failure_kind == "known":
+        failure = runner_module.EnsemblePreconditionError(
+            sentinel,
+            {"private_diagnostic": sentinel},
+        )
+        expected_status = "FAILED_PRECONDITION_ENSEMBLE"
+        expected_type = "EnsemblePreconditionError"
+    else:
+        failure = _UnknownPrivatePipelineFailure(sentinel)
+        expected_status = "FAILED"
+        expected_type = "_UnknownPrivatePipelineFailure"
+
+    failure_context = runner_module._safe_pipeline_failure_context(
+        failure,
+        failed_step="ensemble_calibrate",
+        pipeline_run_id=7001,
+        reason="pipeline run failed",
+    )
+    setattr(failure, "_grandgousier_failure_context", failure_context)
 
     def failing_pipeline(
         _session,
@@ -1723,15 +1761,16 @@ def test_auto_working_catalog_closes_after_pipeline_failure(monkeypatch, tmp_pat
             series_id=int(config.series_id),
             provenance=working_catalog_provenance,
         )
-        raise RuntimeError("synthetic pipeline failure")
+        raise failure
 
     monkeypatch.setattr(auto_process_module, "run_field_pipeline", failing_pipeline)
+    manifest_path = tmp_path / f"{failure_kind}-failure-manifest.json"
     result = process_archive_path(
         session, root=tmp_path, exact_paths=[source_path], series_ids=[1],
-        execute=True, make_light_curve_summary=False,
+        execute=True, make_light_curve_summary=False, manifest_out=manifest_path,
     )
 
-    assert result.status == "FAILED"
+    assert result.status == expected_status
     assert lifecycle == [("clear", 10), ("close", 10)]
     assert [params["pipeline_run_id"] for _sql, params in session.update_statements] == [
         7001
@@ -1754,6 +1793,28 @@ def test_auto_working_catalog_closes_after_pipeline_failure(monkeypatch, tmp_pat
     assert len(created) == 1
     with pytest.raises(RuntimeError, match="closed"):
         _ = created[0].source_ids
+    assert manifest_path.is_file()
+    row = result.pipeline_results[0]
+    assert row["pipeline_run_id"] == 7001
+    assert set(row["failure_context"]) == {
+        "exception_type",
+        "failed_step",
+        "pipeline_run_id",
+        "reason",
+    }
+    assert row["failure_context"] == {
+        "exception_type": expected_type,
+        "failed_step": "ensemble_calibrate",
+        "pipeline_run_id": 7001,
+        "reason": "pipeline run failed",
+    }
+    assert row["error_message"] == f"{expected_type}: pipeline run failed"
+    compact_result = json.dumps(row, ensure_ascii=False)
+    compact_manifest = manifest_path.read_text(encoding="utf-8")
+    for private_value in (sentinel, "private_payload", "private_diagnostic"):
+        assert private_value not in compact_result
+        assert private_value not in compact_manifest
+    assert "diagnostics" not in row
 
 
 @pytest.mark.parametrize("plan_evidence", ["missing_diagnostics", "legacy", "different_split"])

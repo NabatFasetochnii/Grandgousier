@@ -863,6 +863,8 @@ def apply_aperture_correction(
                 result.copied_identity += 1
             else:
                 result.calibrated += 1
+            if dry_run:
+                continue
             correction = float(correction or 0.0)
             scale = 10.0 ** (-0.4 * correction)
             corrected_flux = _scaled(measurement.flux, scale)
@@ -918,7 +920,7 @@ def apply_aperture_correction(
                     "aperture_correction_fallback_reason": model.get("fallback_reason"),
                 }
             )
-            if dry_run or target_cv is None:
+            if target_cv is None:
                 continue
             output_buffer.append(
                 {
@@ -951,6 +953,8 @@ def apply_aperture_correction(
             )
         if diagnose_performance:
             timings["prepare_output_rows"] = time.perf_counter() - _perf_t0
+
+    if not dry_run and target_cv is not None:
         params = dict(target_cv.parameters or {})
         params.update(
             {

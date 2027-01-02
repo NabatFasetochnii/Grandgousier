@@ -61,6 +61,8 @@ from grandgousier.pipeline.runner import (
     FieldPipelineConfig,
     PipelineRunResult,
     _detection_quality_policy,
+    _safe_pipeline_failure_context,
+    _safe_pipeline_failure_message,
     run_field_pipeline,
 )
 from grandgousier.pipeline.recipe_contracts import (
@@ -1559,6 +1561,7 @@ def process_archive_path(
             )
             detection_policy = _detection_quality_policy(config)
             config.command_json.update(detection_policy)
+            pipeline_run_id: int | None = None
             try:
                 if catalog_name is None:
                     reference_callback = None
@@ -1800,21 +1803,35 @@ def process_archive_path(
                     if isinstance(exc, EnsemblePreconditionError)
                     else "FAILED"
                 )
-                if catalog_name is None:
-                    error_message = f"{type(exc).__name__}: automatic field pipeline failed"
-                    failure_diagnostics = {}
-                else:
-                    error_message = f"{type(exc).__name__}: {exc}"
-                    diagnostics = getattr(exc, "diagnostics", None)
-                    failure_diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+                prior_failure_context = getattr(exc, "_grandgousier_failure_context", None)
+                failure_context = _safe_pipeline_failure_context(
+                    exc,
+                    failed_step=(
+                        prior_failure_context.get("failed_step")
+                        if isinstance(prior_failure_context, dict)
+                        else None
+                    ),
+                    pipeline_run_id=(
+                        prior_failure_context.get("pipeline_run_id")
+                        if isinstance(prior_failure_context, dict)
+                        else pipeline_run_id
+                    ),
+                    reason=(
+                        prior_failure_context.get("reason")
+                        if isinstance(prior_failure_context, dict)
+                        else "automatic field pipeline failed"
+                    ),
+                )
+                error_message = _safe_pipeline_failure_message(failure_context)
                 result.pipeline_results.append(
                     {
                         "series_id": int(series["series_id"]),
                         "field_name": series.get("field_name"),
                         "calibration_prefix": prefix,
                         "status": failure_status,
+                        "pipeline_run_id": failure_context["pipeline_run_id"],
+                        "failure_context": failure_context,
                         "error_message": error_message,
-                        **failure_diagnostics,
                     }
                 )
 

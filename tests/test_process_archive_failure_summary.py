@@ -39,3 +39,32 @@ def test_process_archive_summary_surfaces_pipeline_error_message():
             found = True
             break
     assert found
+
+
+def test_pipeline_failure_context_is_allowlisted_and_excludes_exception_text():
+    from grandgousier.pipeline.runner import (
+        _safe_pipeline_failure_context,
+        _safe_pipeline_failure_message,
+    )
+
+    exc = RuntimeError("SYNTHETIC_PRIVATE_EXCEPTION_TEXT")
+    context = _safe_pipeline_failure_context(
+        exc,
+        failed_step="apply_aperture_correction",
+        pipeline_run_id=17,
+        reason="pipeline step failed",
+    )
+
+    assert set(context) == {
+        "exception_type",
+        "failed_step",
+        "pipeline_run_id",
+        "reason",
+    }
+    assert context == {
+        "exception_type": "RuntimeError",
+        "failed_step": "apply_aperture_correction",
+        "pipeline_run_id": 17,
+        "reason": "pipeline step failed",
+    }
+    assert "SYNTHETIC_PRIVATE_EXCEPTION_TEXT" not in _safe_pipeline_failure_message(context)

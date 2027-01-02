@@ -128,6 +128,50 @@ PIPELINE_RECIPE_VERSION = CURRENT_PIPELINE_RECIPE_VERSION
 WORKING_GAIA_CATALOG_PROVENANCE_VERSION = 2
 NO_USABLE_FRAMES_STATUS = "DONE_NO_SCIENCE_FRAMES"
 FAILED_PRECONDITION_ENSEMBLE_STATUS = "FAILED_PRECONDITION_ENSEMBLE"
+_SAFE_FAILURE_REASONS = frozenset(
+    {
+        "pipeline step failed",
+        "pipeline run failed",
+        "automatic field pipeline failed",
+    }
+)
+
+
+def _safe_pipeline_failure_context(
+    exc: BaseException,
+    *,
+    failed_step: str | None,
+    pipeline_run_id: int | None,
+    reason: str,
+) -> dict[str, Any]:
+    """Return the allowlisted, non-exception-text failure context."""
+
+    exception_type = type(exc).__name__
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", exception_type):
+        exception_type = "Exception"
+    step = str(failed_step or "pipeline")
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", step):
+        step = "pipeline"
+    safe_reason = (
+        reason
+        if isinstance(reason, str) and reason in _SAFE_FAILURE_REASONS
+        else "pipeline run failed"
+    )
+    safe_run_id = (
+        int(pipeline_run_id)
+        if isinstance(pipeline_run_id, int) and not isinstance(pipeline_run_id, bool)
+        else None
+    )
+    return {
+        "exception_type": exception_type,
+        "failed_step": step,
+        "pipeline_run_id": safe_run_id,
+        "reason": safe_reason,
+    }
+
+
+def _safe_pipeline_failure_message(context: dict[str, Any]) -> str:
+    return f"{context['exception_type']}: {context['reason']}"
 
 
 class EnsemblePreconditionError(RuntimeError):
@@ -930,7 +974,7 @@ def _run_field_pipeline(
 
     run_uid = config.run_uid or _make_run_uid(config.calibration_prefix)
     calibration_names = _calibration_names(config)
-    outputs: dict[str, str] = {}
+    outputs: dict[str, Any] = {}
     pipeline_run_id: int | None = None
     artifact_publication_root = Path(config.out_dir) if config.out_dir else None
     artifact_publication_baseline = capture_tree_state(artifact_publication_root)
@@ -1460,11 +1504,14 @@ def _run_field_pipeline(
             )
         except Exception as exc:  # noqa: BLE001 - runner must persist failure context before returning.
             elapsed_sec = float(time.perf_counter() - started)
-            error_message = f"{type(exc).__name__}: {exc}"
-            failure_payload = {"elapsed_sec": elapsed_sec}
-            diagnostics = getattr(exc, "diagnostics", None)
-            if isinstance(diagnostics, dict):
-                failure_payload.update(_to_jsonable(diagnostics))
+            failure_context = _safe_pipeline_failure_context(
+                exc,
+                failed_step=step_name,
+                pipeline_run_id=pipeline_run_id,
+                reason="pipeline step failed",
+            )
+            error_message = _safe_pipeline_failure_message(failure_context)
+            failure_payload = {"elapsed_sec": elapsed_sec, **failure_context}
             # A flush/execute error leaves SQLAlchemy in a failed transaction.
             # Roll back the failed step before trying to persist its diagnostics;
             # the step-start record and all earlier successful steps were already
@@ -1483,7 +1530,7 @@ def _run_field_pipeline(
                     pipeline_run_id=pipeline_run_id,
                     pipeline_run_step_id=step_id,
                     step_name=step_name,
-                    context={"order_index": order_index, **failure_payload},
+                    context=failure_context,
                 )
             if not pre_qc_exclusion_zero_write_dry_run:
                 _insert_pipeline_log_event(
@@ -1493,7 +1540,7 @@ def _run_field_pipeline(
                     level="ERROR",
                     event_type="step_failed",
                     message=error_message,
-                    context_json={"step_name": step_name, "order_index": order_index, **failure_payload},
+                    context_json=failure_context,
                 )
             if getattr(exc, "status", None) == "FAILED_PRECONDITION":
                 raise
@@ -3320,6 +3367,26 @@ def _run_field_pipeline(
         _release_pre_qc_detection_seeds()
         _release_candidate_pair_evidence()
         _release_aperture_zp_seeds()
+        failed_step = next(
+            (
+                step.step_name
+                for step in reversed(result.steps)
+                if step.status == "FAILED"
+            ),
+            None,
+        )
+        failure_context = _safe_pipeline_failure_context(
+            exc,
+            failed_step=failed_step,
+            pipeline_run_id=pipeline_run_id,
+            reason="pipeline run failed",
+        )
+        error_message = _safe_pipeline_failure_message(failure_context)
+        result.outputs["failure_context"] = failure_context
+        try:
+            setattr(exc, "_grandgousier_failure_context", failure_context)
+        except Exception:  # noqa: BLE001 - an exception may forbid custom attributes.
+            pass
         # Also recover failures raised outside add_step(), so logging the
         # original exception never degrades into PendingRollbackError.
         if not pre_qc_exclusion_zero_write_dry_run:
@@ -3330,6 +3397,7 @@ def _run_field_pipeline(
                 event_type="run_failed",
                 message="field pipeline run failed",
                 pipeline_run_id=pipeline_run_id,
+                context=failure_context,
             )
         if not pre_qc_exclusion_zero_write_dry_run:
             _insert_pipeline_log_event(
@@ -3338,18 +3406,15 @@ def _run_field_pipeline(
                 pipeline_run_step_id=None,
                 level="ERROR",
                 event_type="run_failed",
-                message=f"{type(exc).__name__}: {exc}",
-                context_json={
-                    "run_uid": run_uid,
-                    **(getattr(exc, "diagnostics", {}) if isinstance(getattr(exc, "diagnostics", None), dict) else {}),
-                },
+                message=error_message,
+                context_json=failure_context,
             )
             try:
                 _snapshot_run_artifacts()
-            except Exception as artifact_exc:  # noqa: BLE001 - never mask the original pipeline failure.
+            except Exception:  # noqa: BLE001 - never mask the original pipeline failure.
                 session.rollback()
                 result.outputs["artifact_registry_status"] = "FAILED"
-                result.outputs["artifact_registry_error"] = f"{type(artifact_exc).__name__}: {artifact_exc}"
+                result.outputs["artifact_registry_error"] = "artifact registry snapshot failed"
             _finish_pipeline_run(session, pipeline_run_id, result.status, _compact_run_summary(result))
         if series_id is not None and pipeline_run_id is not None and not config.dry_run:
             mark_series_pipeline_result(
@@ -3358,7 +3423,7 @@ def _run_field_pipeline(
                 pipeline_run_id=int(pipeline_run_id),
                 pipeline_status=result.status,
                 run_uid=run_uid,
-                error_message=f"{type(exc).__name__}: {exc}",
+                error_message=error_message,
             )
         raise
 
